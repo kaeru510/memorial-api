@@ -5,6 +5,7 @@ import time
 import requests
 import traceback
 import shutil
+import subprocess
 import secrets
 import urllib.parse
 import threading
@@ -687,6 +688,28 @@ def render_segment_remote(index, text, clock, emotion="normal"):
                                          current_style_strength)
         return render_segment(index, wav_future, clock, emotion)
 
+FFMPEG = shutil.which("ffmpeg")
+
+def mp4_audio_b64(mp4_bytes):
+    """mp4 の声を wav にして base64 で返す（ffmpeg がなければ None → ブラウザが動画から声を取り出す）"""
+    if not FFMPEG:
+        return None
+    try:
+        sr = 22050
+        r = subprocess.run([FFMPEG, "-loglevel", "error", "-i", "pipe:0", "-map", "0:a", "-ac", "1", "-ar", str(sr),
+                            "-f", "s16le", "pipe:1"], input=mp4_bytes, capture_output=True, timeout=10)
+        if r.returncode != 0 or not r.stdout:
+            return None
+        buf = io.BytesIO()  # パイプに書く wav は長さの欄が正しくないので、ここで wav にする
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(r.stdout)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
 def render_segment_vc(index, seg, text, clock, emotion="normal"):
     """Live の声のかたまり → Colab で学習した声に変換 → 口パク動画。失敗したら、そのかたまりの文字起こしを今までの方式で"""
     global remote_sec_ema
@@ -707,11 +730,14 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
             remote_sec_ema = 0.7 * remote_sec_ema + 0.3 * elapsed
         print(f"🎬 [区間{index + 1} 声変換→口パク] ({elapsed:.2f}秒, 変換 {res.headers.get('X-VC-Sec', '?')}秒, "
               f"声 {res.headers.get('X-Audio-Duration', '?')}秒)")
-        return res.content
+        # 声は動画と別にブラウザへ送る。ブラウザが声をすき間なく続けて流し、動画は口の動きだけに使う。
+        # 声を Colab から別に受け取るとトンネル（遅い）を通るデータが増えて最初の動画が約2秒遅れたので、
+        # 動画の中の声をこの PC で取り出す（コマ数＝声の長さにしてあるので、声は欠けずに入っている）
+        return res.content, mp4_audio_b64(res.content)
     except Exception as e:
         print(f"ℹ️ 声変換に失敗、今までの方式で合成: {e}")
         if text.strip():
-            return render_segment_remote(index, text, clock, emotion)
+            return render_segment_remote(index, text, clock, emotion), None
         raise
 
 def live_vc_stream(req, person_id, t_send):
@@ -789,10 +815,13 @@ def chat_stream(req: ChatStreamRequest):
             person_id = req.speaker_id if req.speaker_id in brain.list_people() else brain.GUEST_ID
             try:
                 for i, (emotion, text, video_future, dur) in live_vc_stream(req, person_id, t_send):
-                    mp4 = video_future.result()
+                    mp4, audio_b64 = video_future.result()
                     print(f"📤 [区間{i + 1} 送信] ({time.time() - total_start:.2f}秒)")
-                    yield json.dumps({"type": "segment", "index": i, "emotion": emotion, "text": text, "duration": dur,
-                                      "video": base64.b64encode(mp4).decode("ascii")}) + "\n"
+                    ev = {"type": "segment", "index": i, "emotion": emotion, "text": text, "duration": dur,
+                          "video": base64.b64encode(mp4).decode("ascii")}
+                    if audio_b64:
+                        ev["audio"] = audio_b64  # 声は動画と別に、ブラウザですき間なく続けて流す
+                    yield json.dumps(ev) + "\n"
                 yield json.dumps({"type": "done"}) + "\n"
             except Exception as e:
                 traceback.print_exc()

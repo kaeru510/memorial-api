@@ -131,6 +131,11 @@ def join_smoothly(wav_bytes, la_sec, st):
         y = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32)
     la = int(round(la_sec * sr))
     body, tail = (y[:len(y) - la], y[len(y) - la:]) if la > 0 else (y, y[:0])
+    # 長さを動画のコマ（1/25秒）のちょうど倍数にそろえる。かたまりは Live 側で 40ms の倍数に区切ってあり、
+    # 差はサンプリング周波数の変換による数サンプルだけ。これで動画と声の長さが一致し、つなぎ目で声が欠けない
+    frame = sr / 25.0
+    n = max(1, int(round(len(body) / frame))) * int(round(frame))
+    body = np.pad(body, (0, max(0, n - len(body))))[:n]
     prev = st.get("vc_tail") if st is not None else None
     if prev is not None and len(prev) and len(body):
         n = min(len(prev), len(body))
@@ -208,7 +213,7 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
                 try:
                     duration, vc_sec = convert_to_file(st)
                     my_start = st["next_frame"]
-                    st["next_frame"] = my_start + count_video_frames(temp_wav)
+                    st["next_frame"] = my_start + count_video_frames(temp_wav, exact=True)
                 finally:
                     st["next_index"] = max(st["next_index"], seg_index + 1)
                     st["cond"].notify_all()
@@ -219,7 +224,7 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
         out_mp4 = temp_wav.replace(".wav", ".mp4")
         try:
             with gpu_lock:
-                mp4_path = fast_process_pipeline(None, temp_wav, my_start, out_mp4, emotion or None, ramp_in)
+                mp4_path = fast_process_pipeline(None, temp_wav, my_start, out_mp4, emotion or None, ramp_in, exact=True)
             print(f"⚡ [声変換→動画 完了] 変換 {vc_sec:.2f}秒 | 合計 {time.time() - t0:.2f}秒 ({duration:.1f}秒の声)", flush=True)
             return FileResponse(
                 mp4_path, media_type="video/mp4", filename="final_output.mp4",

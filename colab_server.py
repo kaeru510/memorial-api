@@ -520,7 +520,7 @@ def setup_avatar(face_img_path):
 # ==============================================================================
 TALK_MAX_DIM = 400  # 口パク動画・待機動画の長辺（両者を同じ見た目にするため共通）
 
-def encode_frames_to_mp4(frames, out_path, audio_path=None):
+def encode_frames_to_mp4(frames, out_path, audio_path=None, shortest=True):
     """フレーム列を FFmpeg の標準入力へ流し込み mp4 化（口パク動画と待機動画で同じ画質設定を使う）"""
     orig_h, orig_w, _ = frames[0].shape
     scale = min(TALK_MAX_DIM / max(orig_h, orig_w), 1.0)
@@ -551,7 +551,9 @@ def encode_frames_to_mp4(frames, out_path, audio_path=None):
         "-pix_fmt", "yuv420p",
     ]
     if audio_path:
-        ffmpeg_cmd += ["-c:a", "aac", "-b:a", "48k", "-ac", "1", "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+        ffmpeg_cmd += ["-c:a", "aac", "-b:a", "48k", "-ac", "1", "-map", "0:v:0", "-map", "1:a:0"]
+        if shortest:  # exact（コマ数＝声の長さ）のときは音を切らない
+            ffmpeg_cmd += ["-shortest"]
     ffmpeg_cmd.append(out_path)
 
     proc = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -588,8 +590,10 @@ def mouth_blend_mask(h, w):
         _mouth_mask_cache[key] = m[..., None]
     return _mouth_mask_cache[key]
 
-def count_video_frames(audio_path):
+def count_video_frames(audio_path, exact=False):
     """fast_process_pipeline がこの音声から作る動画のコマ数（区間をつなぐ開始コマの計算用。下と同じ数え方）"""
+    if exact:
+        return max(1, int(round(len(audio.load_wav(audio_path, 16000)) * cached_fps / 16000)))
     mel_len = max(audio.melspectrogram(audio.load_wav(audio_path, 16000)).shape[1], 16)
     mel_idx_multiplier = 80.0 / cached_fps
     i = 0
@@ -597,10 +601,13 @@ def count_video_frames(audio_path):
         i += 1
     return i + 1
 
-def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/content/final_synced_output.mp4", emotion=None, ramp_in=0):
+def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/content/final_synced_output.mp4", emotion=None, ramp_in=0, exact=False):
     """start_frame: ループ動画の何コマ目から合成を始めるか（区間をまたいで頭の動きを連続させる）
     emotion: 感情ループ（happy / calm / sad）を土台にする。未生成なら通常ループ
-    ramp_in: 先頭の何コマで通常の顔から感情の顔へ徐々に移すか（返事の最初の区間で使い、表情の急変を防ぐ）"""
+    ramp_in: 先頭の何コマで通常の顔から感情の顔へ徐々に移すか（返事の最初の区間で使い、表情の急変を防ぐ）
+    exact: コマ数を声の長さちょうど（1コマ 1/fps 秒）にして、音を1つも切らない。
+           ふつうの数え方だと最後の約0.13秒ぶんのコマが作られず、-shortest で声の最後が切れる。
+           文の途中で区切る声のかたまり（案A）では、つなぎ目ごとに声が欠けて聞こえるため（2026-12-04）"""
     t_start = time.time()
 
     if gpu_face_tensor is None or len(cached_frames) == 0:
@@ -616,14 +623,20 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
 
     mel_chunks = []
     mel_idx_multiplier = 80.0 / cached_fps
-    i = 0
-    while True:
-        start_idx = int(i * mel_idx_multiplier)
-        if start_idx + 16 > len(mel[0]):
-            mel_chunks.append(mel[:, len(mel[0]) - 16:])
-            break
-        mel_chunks.append(mel[:, start_idx : start_idx + 16])
-        i += 1
+    if exact:
+        last = mel.shape[1] - 16
+        for k in range(count_video_frames(audio_path, exact=True)):
+            start_idx = min(int(k * mel_idx_multiplier), last)
+            mel_chunks.append(mel[:, start_idx : start_idx + 16])
+    else:
+        i = 0
+        while True:
+            start_idx = int(i * mel_idx_multiplier)
+            if start_idx + 16 > len(mel[0]):
+                mel_chunks.append(mel[:, len(mel[0]) - 16:])
+                break
+            mel_chunks.append(mel[:, start_idx : start_idx + 16])
+            i += 1
 
     num_frames = len(mel_chunks)
     total_cached = len(cached_frames)
@@ -666,7 +679,7 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
 
     t_enc = time.time()
     final_mp4 = out_path
-    target_w, target_h = encode_frames_to_mp4(full_frames, final_mp4, audio_path)
+    target_w, target_h = encode_frames_to_mp4(full_frames, final_mp4, audio_path, shortest=not exact)
     enc_sec = time.time() - t_enc
 
     print(f"⚡ 推論: {gpu_sec:.2f}秒 | エンコード: {enc_sec:.2f}秒 ({target_w}x{target_h}) | 合計: {time.time() - t_start:.2f}秒")

@@ -6,6 +6,8 @@ live_voice.py - Gemini 4 Live で声の返事を受け取り、口パク用の�
     （以降を最初より長くすると、前のかたまりを流し終わるまでに次が間に合わず無音のすき間ができる）
   - 短いかたまりだけで変換すると似なくなるので、直前の声 4秒を付けて変換し、かたまりの部分だけを使う
   - かたまりごとに声が変わって聞こえるので、後ろに 0.2秒はみ出して変換し、次のかたまりの頭と重ねてつなぐ（Colab 側）
+  - かたまりは口パク動画の1コマ（40ms）の倍数の長さで区切る。動画と声の長さが一致し、つなぎ目で声が欠けない
+    （以前は動画のコマ数が声より約0.13秒少なく、かたまりごとに声の最後が切れていた。2026-12-04）
   - Live への接続に約0.45秒かかるので、返事のあとに次の接続を開いておく（予備の接続、8分で作り直す）
 
 使い方:
@@ -35,6 +37,7 @@ QUIET_WIN = 0.06                  # 声の小さいところを探す窓（秒�
 LA_SEC = float(_os.environ.get("LIVE_LA", "0.2"))  # かたまりの後ろに少しはみ出して変換し、次のかたまりの頭と重ねてなめらかにつなぐ（秒）
 CTX_SEC = float(_os.environ.get("LIVE_CTX", "4.0"))  # 変換のときに前に付ける直前の声（秒）。短いかたまりだけで変換すると似なくなる
 SPARE_MAX_AGE = 8 * 60            # 予備の接続はこれより古ければ作り直す
+FRAME_N = SR // 25                # 口パク動画の1コマ（40ms）。かたまりはこの倍数の長さで区切る（動画と声の長さを一致させ、つなぎ目で声を欠かさない）
 
 
 def to_wav(pcm16):
@@ -92,11 +95,15 @@ class Segmenter:
             cut, rms = find_cut(self.buf, lo, min(len(self.buf) - la_n, hi))
             if cut is None or (rms > 0.15 * peak and len(self.buf) - la_n < hi):
                 break
+            cut = max(FRAME_N, int(round(cut / FRAME_N)) * FRAME_N)
+            if cut > len(self.buf) - la_n:
+                cut -= FRAME_N
             # 区切りの後ろ LA_SEC 秒（はみ出し）が届いてから出す。はみ出しは次のかたまりの頭でもある
             out.append(self._emit(self.buf[:cut].copy(), self.buf[cut:cut + la_n].copy()))
             self.buf = self.buf[cut:]
         if final and len(self.buf) > int(0.15 * SR):
-            out.append(self._emit(self.buf.copy(), self.buf[:0]))
+            last = np.pad(self.buf, (0, -len(self.buf) % FRAME_N))  # 最後は無音を足してコマの倍数に
+            out.append(self._emit(last, self.buf[:0]))
             self.buf = np.zeros(0, dtype=np.int16)
         return out
 
