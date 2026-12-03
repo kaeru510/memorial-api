@@ -137,6 +137,11 @@ if not os.path.exists("/content/base_avatar_cache.npz") and os.path.exists(f"{DR
     shutil.copy(f"{DRIVE_DIR}/base_avatar_cache.npz", "/content/base_avatar_cache.npz")
 if not os.path.exists(f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth") and os.path.exists(f"{DRIVE_DIR}/checkpoints/wav2lip_gan.pth"):
     shutil.copy(f"{DRIVE_DIR}/checkpoints/wav2lip_gan.pth", f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth")
+if not os.path.exists(f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth"):
+    # Drive が使えないとき（Colab MCP から起動したときなど）は Hugging Face から取る（公式と同じ 436MB）
+    print("📥 Wav2Lip の重み (wav2lip_gan.pth) を Hugging Face から取得中...")
+    subprocess.run(["wget", "-q", "-O", f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth",
+                    "https://huggingface.co/camenduru/Wav2Lip/resolve/main/checkpoints/wav2lip_gan.pth"], check=False)
 
 # (5) 顔検出モデル (s3fd) の確認 & PyTorch 2.x パッチ適用
 sfd_dir = f"{WAV2LIP_DIR}/face_detection/detection/sfd"
