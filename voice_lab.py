@@ -402,8 +402,12 @@ def shutdown_runtime():
 if __name__ == "__main__":
     # python voice_lab.py train <model> <epochs> <aivis_url>
     #   model が __shutdown__ のときは学習せず、ランタイム（GPU）を返却する
+    #   model が __seedvc__ のときは Seed-VC（声変換）の実験（vc_lab.py）。epochs の欄を学習回数として使う
     if len(sys.argv) >= 5 and sys.argv[1] == "train":
         if sys.argv[2] == "__shutdown__":
             shutdown_runtime()
+        elif sys.argv[2] == "__seedvc__":
+            import vc_lab
+            vc_lab.run(int(sys.argv[3]))
         else:
             run_job(sys.argv[2], int(sys.argv[3]), sys.argv[4])
