@@ -24,6 +24,7 @@ CONFIG = "configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml"
 # Seed-VC の説明書の推奨値（リアルタイム用の小さいモデル）
 P = dict(diffusion_steps=10, inference_cfg_rate=0.7, max_prompt_length=3.0, block_time=0.18,
          crossfade_time=0.04, extra_time_ce=2.5, extra_time=0.5, extra_time_right=0.02)
+P.update(json.loads(os.environ.get("VC_PARAMS", "{}")))  # 設定を変えて試すとき（例: {"diffusion_steps": 6}）
 
 os.chdir(SVC_DIR)
 sys.path.insert(0, SVC_DIR)
@@ -104,6 +105,7 @@ allt = np.concatenate([r_["chunk_ms"] for r_ in res])
 summary = dict(params=P, algo_delay_s=round(algo_delay, 3), block_ms=P["block_time"] * 1000,
                chunk_ms_median=float(np.median(allt)), chunk_ms_p90=float(np.percentile(allt, 90)),
                chunk_ms_max=float(allt.max()), keeps_up=bool(np.percentile(allt, 90) < P["block_time"] * 1000),
+               late_ratio=float(np.mean(allt > P["block_time"] * 1000)),  # 間に合わなかった切れの割合（途切れ）
                gpu=torch.cuda.get_device_name(0), files=res)
 json.dump(summary, open(os.path.join(OUT_DIR, "times.json"), "w"), ensure_ascii=False, indent=1)
 print(f"まとめ: 1切れ 中央値 {summary['chunk_ms_median']:.0f} ms（切れの長さ {P['block_time'] * 1000:.0f} ms）"
