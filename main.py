@@ -156,13 +156,16 @@ VOICE_ENGINE = os.environ.get("VOICE_ENGINE", "live_vc").strip()
 VC_MODEL_PATH = os.environ.get("VC_MODEL_PATH", os.path.join(BASE_DIR, "voice_data", "seedvc_live", "model.pth"))
 VC_REF_PATH = os.environ.get("VC_REF_PATH", os.path.join(BASE_DIR, "voice_data", "seedvc_live", "ref.wav"))
 # Live は声だけを返す（感情タグを付けられない）ので、形式のルールから感情タグを除く。感情は別に判定する
+# 「必ず短いリアクションから始める」は、文章→声の方式で最初の区間を短くして早く話し始めるためのもの。
+# Live は始まりの速さが変わらず、決まった言い出しは機械っぽいので入れない（2026-12-03 山田さん）
+# 声の調子の指示は、聞き比べで「指示ありのほうが気持ちがこもっている」（2026-12-03 山田さん）
 LIVE_INSTRUCTION = """
-以下の形式のルールを必ず守って、声で返答してください：
+以下のルールを必ず守って、声で返答してください：
 1. 口調・一人称・語尾は、上の人物設定に従ってください（人物設定がなければ明るく親しみやすい口調）。
 2. 会話のテンポを最優先するため、返答全体は20文字〜45文字程度に短くまとめてください。
-3. 返答は必ず、相手の発言に合った短いリアクション（2〜6文字程度）で始め、そのあとに本文を1文続けてください。
-   リアクションは内容に合わせて毎回変え、同じ言葉を続けて使わないでください。
-4. 文末は、その人物の話し方で自然に会話を完結させてください。
+3. 文末は、その人物の話し方で自然に会話を完結させてください。
+4. 声の調子は、相手の気持ちに寄り添って自然に変えてください。嬉しい話には明るく弾んだ声で、
+   悲しい話や落ち込んでいる話には、ゆっくり、やさしく、静かな声で。疲れている相手には、いたわるように穏やかに。
 """
 import live_voice
 live = live_voice.LiveVoice(gemini_client)
@@ -695,7 +698,7 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
             f"{fetch_latest_colab_url()}/api/generate_from_audio_vc",
             files={"audio": (f"seg_{index}.wav", seg["wav"], "audio/wav")},
             data={"start_frame": str(start_frame), "turn_id": clock["turn_id"], "seg_index": str(index),
-                  "ctx_sec": f"{seg['ctx_sec']:.4f}",
+                  "ctx_sec": f"{seg['ctx_sec']:.4f}", "la_sec": f"{seg['la_sec']:.4f}",
                   "emotion": emotion, "ramp_in": str(ramp_for(index, emotion))},
             headers=TUNNEL_HEADERS, timeout=20)
         res.raise_for_status()

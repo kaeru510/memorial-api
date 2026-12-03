@@ -119,6 +119,35 @@ def convert_wav(wav_bytes, ctx_sec=0.0):
     return r.content, float(r.headers.get("X-VC-Sec", "0"))
 
 
+def join_smoothly(wav_bytes, la_sec, st):
+    """変換した「かたまり＋はみ出し」から、かたまりの部分を取り出す。頭は前のかたまりのはみ出し（同じ声の部分を
+    前の変換で作ったもの）と重ねてなめらかにつなぎ、自分のはみ出しは次のかたまりのために取っておく"""
+    import io
+    import wave
+
+    import numpy as np
+    with wave.open(io.BytesIO(wav_bytes)) as w:
+        sr = w.getframerate()
+        y = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32)
+    la = int(round(la_sec * sr))
+    body, tail = (y[:len(y) - la], y[len(y) - la:]) if la > 0 else (y, y[:0])
+    prev = st.get("vc_tail") if st is not None else None
+    if prev is not None and len(prev) and len(body):
+        n = min(len(prev), len(body))
+        a = np.sin(0.5 * np.pi * np.linspace(0.0, 1.0, n)) ** 2  # 前の声 → 今の声 へ少しずつ
+        body = body.copy()
+        body[:n] = prev[:n] * (1 - a) + body[:n] * a
+    if st is not None:
+        st["vc_tail"] = tail
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(np.clip(body, -32768, 32767).astype(np.int16).tobytes())
+    return out.getvalue()
+
+
 def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_video_frames):
     from fastapi import File, Form, HTTPException, UploadFile
     from fastapi.responses import FileResponse
@@ -154,6 +183,7 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
         emotion: str = Form(""),
         ramp_in: int = Form(0),
         ctx_sec: float = Form(0.0),
+        la_sec: float = Form(0.0),
     ):
         """Live の声のかたまり → 学習した声に変換 → 口パク動画。turn_id があれば区間順にコマ位置を連結"""
         if not state["ready"]:
@@ -163,8 +193,9 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
         src = audio.file.read()
         temp_wav = f"/content/vcreq_{turn_id or 'x'}_{seg_index}_{int(time.time() * 1000)}.wav"
 
-        def convert_to_file():
+        def convert_to_file(st=None):
             wav, sec = convert_wav(src, ctx_sec)
+            wav = join_smoothly(wav, la_sec, st)
             with open(temp_wav, "wb") as f:
                 f.write(wav)
             with wave.open(temp_wav) as w:
@@ -175,7 +206,7 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
             with st["cond"]:
                 st["cond"].wait_for(lambda: st["next_index"] >= seg_index, timeout=15)
                 try:
-                    duration, vc_sec = convert_to_file()
+                    duration, vc_sec = convert_to_file(st)
                     my_start = st["next_frame"]
                     st["next_frame"] = my_start + count_video_frames(temp_wav)
                 finally:

@@ -5,12 +5,14 @@ live_voice.py - Gemini 4 Live で声の返事を受け取り、口パク用の�
   - 最初のかたまりは 1.5〜2秒、以降は 0.8〜1.4秒で、声の小さいところ（息継ぎ）で区切る
     （以降を最初より長くすると、前のかたまりを流し終わるまでに次が間に合わず無音のすき間ができる）
   - 短いかたまりだけで変換すると似なくなるので、直前の声 4秒を付けて変換し、かたまりの部分だけを使う
+  - かたまりごとに声が変わって聞こえるので、後ろに 0.2秒はみ出して変換し、次のかたまりの頭と重ねてつなぐ（Colab 側）
   - Live への接続に約0.45秒かかるので、返事のあとに次の接続を開いておく（予備の接続、8分で作り直す）
 
 使い方:
   lv = LiveVoice(genai_client)
   for kind, a, b in lv.reply(system_instruction, history, message):
-      kind == "seg"  → a = {"wav": 直前の声＋かたまりの wav（24kHz）, "ctx_sec": 直前の声の長さ, "dur": かたまりの長さ}, b = その間の文字起こし
+      kind == "seg"  → a = {"wav": 直前の声＋かたまり＋はみ出しの wav（24kHz）, "ctx_sec": 直前の声の長さ, "la_sec": はみ出しの長さ,
+                            "dur": かたまりの長さ}, b = その間の文字起こし
       kind == "done" → a = 返事全体の文字起こし
 """
 import asyncio
@@ -30,6 +32,7 @@ SR = 24000
 import os as _os
 FIRST_MIN, FIRST_MAX, NEXT_MIN, NEXT_MAX = (float(v) for v in _os.environ.get("LIVE_SEG", "1.5,2.0,0.8,1.4").split(","))
 QUIET_WIN = 0.06                  # 声の小さいところを探す窓（秒）
+LA_SEC = float(_os.environ.get("LIVE_LA", "0.2"))  # かたまりの後ろに少しはみ出して変換し、次のかたまりの頭と重ねてなめらかにつなぐ（秒）
 CTX_SEC = float(_os.environ.get("LIVE_CTX", "4.0"))  # 変換のときに前に付ける直前の声（秒）。短いかたまりだけで変換すると似なくなる
 SPARE_MAX_AGE = 8 * 60            # 予備の接続はこれより古ければ作り直す
 
@@ -67,11 +70,11 @@ class Segmenter:
         self.prev = np.zeros(0, dtype=np.int16)  # 出したかたまりの声（文脈用に最後の CTX_SEC 秒だけ持つ）
         self.n = 0  # 出したかたまりの数
 
-    def _emit(self, chunk):
+    def _emit(self, chunk, la):
         ctx = self.prev[-int(CTX_SEC * SR):] if CTX_SEC > 0 else self.prev[:0]
         self.prev = np.concatenate([self.prev, chunk])[-int(max(CTX_SEC, 0.01) * SR):]
         self.n += 1
-        return chunk, ctx
+        return chunk, ctx, la
 
     def push(self, pcm_bytes, final=False):
         self.buf = np.concatenate([self.buf, np.frombuffer(pcm_bytes, dtype=np.int16)])
@@ -83,13 +86,17 @@ class Segmenter:
                 break
             # 区切りの目安: 最低の長さを超えたところで、はっきり静かな所（息継ぎ）があればそこ。なければ最大の長さで一番静かな所
             peak = float(np.sqrt(np.mean(self.buf[:min(len(self.buf), hi)].astype(np.float32) ** 2))) + 1e-6
-            cut, rms = find_cut(self.buf, lo, min(len(self.buf), hi))
-            if cut is None or (rms > 0.15 * peak and len(self.buf) < hi):
+            la_n = int(LA_SEC * SR)
+            if len(self.buf) < lo + la_n:
                 break
-            out.append(self._emit(self.buf[:cut].copy()))
+            cut, rms = find_cut(self.buf, lo, min(len(self.buf) - la_n, hi))
+            if cut is None or (rms > 0.15 * peak and len(self.buf) - la_n < hi):
+                break
+            # 区切りの後ろ LA_SEC 秒（はみ出し）が届いてから出す。はみ出しは次のかたまりの頭でもある
+            out.append(self._emit(self.buf[:cut].copy(), self.buf[cut:cut + la_n].copy()))
             self.buf = self.buf[cut:]
         if final and len(self.buf) > int(0.15 * SR):
-            out.append(self._emit(self.buf.copy()))
+            out.append(self._emit(self.buf.copy(), self.buf[:0]))
             self.buf = np.zeros(0, dtype=np.int16)
         return out
 
@@ -162,9 +169,9 @@ class LiveVoice:
                     if r.data or done:
                         if r.data and first is None:
                             first = time.time() - t0
-                        for chunk, ctx in seg.push(r.data or b"", final=done):
-                            q.put(("seg", {"wav": to_wav(np.concatenate([ctx, chunk])), "ctx_sec": len(ctx) / SR,
-                                           "dur": len(chunk) / SR}, text_pending))
+                        for chunk, ctx, la in seg.push(r.data or b"", final=done):
+                            q.put(("seg", {"wav": to_wav(np.concatenate([ctx, chunk, la])), "ctx_sec": len(ctx) / SR,
+                                           "la_sec": len(la) / SR, "dur": len(chunk) / SR}, text_pending))
                             text_pending = ""
                     if done:
                         break
