@@ -30,7 +30,7 @@ def cleanup_previous_run():
                 pid = int(f.read().rsplit(")", 1)[1].split()[1])
         except Exception:
             break
-    targets = ("colab_server.py", "run.py --use_gpu", "ngrok http", "cloudflared tunnel")
+    targets = ("colab_server.py", "run.py --use_gpu", "ngrok http", "cloudflared tunnel", "vc_service.py")
     killed = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit() or int(entry) in ancestors:
@@ -756,6 +756,9 @@ def aivis_setup_worker():
                             "https://github.com/Aivis-Project/AivisSpeech-Engine.git", AIVIS_DIR], check=True)
         step("依存ライブラリをインストール中（Python 3.11 環境を作成）...")
         subprocess.run(["uv", "sync", "--no-default-groups", "-q"], cwd=AIVIS_DIR, check=True)
+        # AivisSpeech が Python 3.13 になり、GPUtil が使う distutils が無くて起動しない → setuptools の代わりを入れる
+        subprocess.run(["uv", "pip", "install", "-q", "--python", os.path.join(AIVIS_DIR, ".venv/bin/python"), "setuptools"],
+                       cwd=AIVIS_DIR, check=True)
 
         # モデル配置（ソース実行時の保存先は AivisSpeech-Engine-Dev）
         model_dir = os.path.expanduser("~/.local/share/AivisSpeech-Engine-Dev/Models")
@@ -839,7 +842,12 @@ def api_idle_video(emotion: str = ""):
 @api_app.get("/api/tts_status")
 def api_tts_status():
     # turn_support: 区間の並行依頼に対応 / emotions: 生成済みの感情ループ
-    return {**aivis_state, "turn_support": True, "emotions": sorted(emotion_cache)}
+    try:
+        import vc_live
+        vc = {"ready": vc_live.state["ready"], "detail": vc_live.state["detail"]}
+    except Exception:
+        vc = {"ready": False, "detail": "なし"}
+    return {**aivis_state, "turn_support": True, "emotions": sorted(emotion_cache), "vc": vc}
 
 # 1回の返答（turn）の区間は並行してリクエストされる。音声合成だけは区間順に行い、
 # 各区間の開始コマ = 前の区間の終了コマ として頭の動きを連続させる。口パク合成は GPU を1本ずつ使う。
@@ -1082,6 +1090,14 @@ try:
     print("✅ 声の学習 API を登録しました (/api/voice/*)")
 except Exception as e:
     print(f"⚠️ 声の学習 API の登録をスキップ: {e}")
+
+# Gemini 4 Live の声 → Seed-VC（学習した声）→ 口パク。失敗してもサーバー本体には影響させない
+try:
+    import vc_live
+    vc_live.register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_video_frames)
+    print("✅ 声変換 (Live → 学習した声) API を登録しました (/api/vc/*, /api/generate_from_audio_vc)")
+except Exception as e:
+    print(f"⚠️ 声変換 API の登録をスキップ: {e}")
 
 # ==============================================================================
 # 7. 高速トンネル (Cloudflare) ＆ URL自動クラウド同期

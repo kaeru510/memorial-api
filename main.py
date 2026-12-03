@@ -146,6 +146,49 @@ def get_chat(person_id):
     _chat_sessions[person_id] = (brain.version["n"], chat)
     return chat
 
+# ----------------------------------------------------
+# 声の返事の作り方（2026-12-03 案A）
+#   live_vc: Gemini 4 Live が声で返事 → 1〜4秒のかたまり → Colab で学習した声（Seed-VC）に変換 → 口パク
+#   classic: 3.5 Flash Lite が文章 → Colab で声を合成（AivisSpeech）→ 口パク（今までの方式）
+#   live_vc は Colab の声変換が準備できているときだけ使い、だめなら classic に戻る
+# ----------------------------------------------------
+VOICE_ENGINE = os.environ.get("VOICE_ENGINE", "live_vc").strip()
+VC_MODEL_PATH = os.environ.get("VC_MODEL_PATH", os.path.join(BASE_DIR, "voice_data", "seedvc_live", "model.pth"))
+VC_REF_PATH = os.environ.get("VC_REF_PATH", os.path.join(BASE_DIR, "voice_data", "seedvc_live", "ref.wav"))
+# Live は声だけを返す（感情タグを付けられない）ので、形式のルールから感情タグを除く。感情は別に判定する
+LIVE_INSTRUCTION = """
+以下の形式のルールを必ず守って、声で返答してください：
+1. 口調・一人称・語尾は、上の人物設定に従ってください（人物設定がなければ明るく親しみやすい口調）。
+2. 会話のテンポを最優先するため、返答全体は20文字〜45文字程度に短くまとめてください。
+3. 返答は必ず、相手の発言に合った短いリアクション（2〜6文字程度）で始め、そのあとに本文を1文続けてください。
+   リアクションは内容に合わせて毎回変え、同じ言葉を続けて使わないでください。
+4. 文末は、その人物の話し方で自然に会話を完結させてください。
+"""
+import live_voice
+live = live_voice.LiveVoice(gemini_client)
+
+def live_system_instruction(person_id):
+    return brain.build_system_instruction(LIVE_INSTRUCTION, person_id)
+
+if VOICE_ENGINE == "live_vc":
+    live.prewarm(live_system_instruction(brain.GUEST_ID))  # 最初の返事から接続待ちをなくす
+
+EMOTION_PROMPT = ("次の発言に、やさしいおじいちゃん・おばあちゃんが返事をするとき、どの気持ちで返すのが合うかを "
+                  "happy, calm, sad, normal から1つだけ英単語で答えてください。"
+                  "嬉しい話題・感謝・挨拶は happy、共感・励まし・労いは calm、悲しい話・寂しさは sad、質問への答えや説明は normal。\n発言: ")
+emotion_executor = ThreadPoolExecutor(max_workers=2)
+
+def classify_emotion(message):
+    """Live の返事の感情（顔と合わせる）。相手の発言から 3.5 Flash Lite で判定（Live と並行、1.2秒で打ち切り）"""
+    try:
+        r = gemini_client.models.generate_content(
+            model=GEMINI_MODEL, contents=EMOTION_PROMPT + message,
+            config=types.GenerateContentConfig(temperature=0, max_output_tokens=5))
+        m = re.search(r"happy|calm|sad|normal", (r.text or "").lower())
+        return normalize_emotion(m.group(0)) if m else "normal"
+    except Exception:
+        return "normal"
+
 print("⚡ AI エンジンをウォームアップ中...")
 try:
     gemini_client.models.generate_content(
@@ -558,25 +601,53 @@ def render_segment(index, wav_future, clock, emotion="normal"):
 # ----------------------------------------------------
 colab_tts_ready = False
 colab_turn_support = False  # Colab 側が区間の並行依頼（turn_id）に対応しているか
+colab_vc_ready = False      # Colab 側の声変換（Live → 学習した声）が使えるか
 remote_sec_ema = 1.0      # テキスト→動画（Colab 一括）の所要秒数の移動平均
 
 def poll_colab_tts():
     """Colab 側の GPU 音声合成の準備状況を定期確認（未準備・失敗時はローカルの CPU 合成を使う）"""
-    global colab_tts_ready, colab_turn_support
-    last_detail = None
+    global colab_tts_ready, colab_turn_support, colab_vc_ready
+    last_detail, last_vc = None, None
+    uploaded_to = None  # 学習した声のモデルを送った Colab の URL（起動し直したら送り直す）
     while True:
+        vc = {}
         try:
-            res = requests.get(f"{fetch_latest_colab_url()}/api/tts_status", headers=TUNNEL_HEADERS, timeout=5)
+            url = fetch_latest_colab_url()
+            res = requests.get(f"{url}/api/tts_status", headers=TUNNEL_HEADERS, timeout=5)
             data = res.json() if res.ok else {}
             ready = bool(data.get("ready"))
             colab_turn_support = bool(data.get("turn_support"))
             detail = data.get("detail", f"HTTP {res.status_code}")
+            vc = data.get("vc") or {}
         except Exception as e:
-            ready, detail = False, f"接続不可: {type(e).__name__}"
+            ready, detail, url = False, f"接続不可: {type(e).__name__}", None
         if ready != colab_tts_ready or detail != last_detail:
             print(f"🗣️ Colab GPU 音声合成: {'使用中' if ready else '未使用'} ({detail})")
         colab_tts_ready, last_detail = ready, detail
+        colab_vc_ready = bool(vc.get("ready"))
+        if VOICE_ENGINE == "live_vc":
+            if vc.get("detail") != last_vc:
+                print(f"🎙️ Colab 声変換 (Live → 学習した声): {'使用中' if colab_vc_ready else '未使用'} ({vc.get('detail', 'なし')})")
+                last_vc = vc.get("detail")
+            if url and not colab_vc_ready and "モデル待ち" in (vc.get("detail") or "") and uploaded_to != url:
+                threading.Thread(target=upload_vc_model, args=(url,), daemon=True).start()
+                uploaded_to = url
         time.sleep(15)
+
+def upload_vc_model(url):
+    """学習した声のモデルと見本を Colab に送る（本人の声なので GitHub には置かず、ここから直接送る）"""
+    if not (os.path.exists(VC_MODEL_PATH) and os.path.exists(VC_REF_PATH)):
+        print(f"⚠️ 学習した声のモデルが見つかりません: {VC_MODEL_PATH}")
+        return
+    try:
+        t = time.time()
+        with open(VC_MODEL_PATH, "rb") as m, open(VC_REF_PATH, "rb") as r:
+            res = requests.post(f"{url}/api/vc/upload", files={"model": ("model.pth", m), "ref": ("ref.wav", r)},
+                                headers=TUNNEL_HEADERS, timeout=600)
+        res.raise_for_status()
+        print(f"📤 学習した声のモデルを Colab に送りました（{time.time() - t:.0f}秒）")
+    except Exception as e:
+        print(f"⚠️ 学習した声のモデルの送信に失敗: {e}")
 
 threading.Thread(target=poll_colab_tts, daemon=True).start()
 
@@ -613,9 +684,118 @@ def render_segment_remote(index, text, clock, emotion="normal"):
                                          current_style_strength)
         return render_segment(index, wav_future, clock, emotion)
 
+def render_segment_vc(index, seg, text, clock, emotion="normal"):
+    """Live の声のかたまり → Colab で学習した声に変換 → 口パク動画。失敗したら、そのかたまりの文字起こしを今までの方式で"""
+    global remote_sec_ema
+    now = time.time()
+    play_at = now + remote_sec_ema
+    start_frame = round((clock["idle_time"] + (play_at - clock["t_send"])) * IDLE_FPS) % IDLE_TOTAL_FRAMES
+    try:
+        res = requests.post(
+            f"{fetch_latest_colab_url()}/api/generate_from_audio_vc",
+            files={"audio": (f"seg_{index}.wav", seg["wav"], "audio/wav")},
+            data={"start_frame": str(start_frame), "turn_id": clock["turn_id"], "seg_index": str(index),
+                  "ctx_sec": f"{seg['ctx_sec']:.4f}",
+                  "emotion": emotion, "ramp_in": str(ramp_for(index, emotion))},
+            headers=TUNNEL_HEADERS, timeout=20)
+        res.raise_for_status()
+        elapsed = time.time() - now
+        if index == 0:
+            remote_sec_ema = 0.7 * remote_sec_ema + 0.3 * elapsed
+        print(f"🎬 [区間{index + 1} 声変換→口パク] ({elapsed:.2f}秒, 変換 {res.headers.get('X-VC-Sec', '?')}秒, "
+              f"声 {res.headers.get('X-Audio-Duration', '?')}秒)")
+        return res.content
+    except Exception as e:
+        print(f"ℹ️ 声変換に失敗、今までの方式で合成: {e}")
+        if text.strip():
+            return render_segment_remote(index, text, clock, emotion)
+        raise
+
+def live_vc_stream(req, person_id, t_send):
+    """Gemini 4 Live の返事を、かたまりごとに 声変換→口パク して NDJSON で返す（chat_stream の live_vc 版）"""
+    total_start = time.time()
+    clock = {"t_send": t_send, "idle_time": req.idle_time, "prev_end": 0.0, "turn_id": secrets.token_hex(6)}
+    emotion_future = emotion_executor.submit(classify_emotion, req.message)
+    sysinst = live_system_instruction(person_id)
+    state = {"emotion": None, "jobs": [], "reply_text": "", "info": {}, "error": None, "done": False}
+    cond = threading.Condition()
+
+    def produce():
+        """Live の声を受け取り、かたまりができるたびに 声変換→口パク を依頼する（送る側とは別スレッド）"""
+        try:
+            history = [(r, EMOTION_TAG.sub("", t)) for r, t in brain.recent_history(person_id)]  # 感情タグは読ませない
+            for kind, a, b in live.reply(sysinst, history, req.message):
+                if kind == "error":
+                    raise RuntimeError(a)
+                if kind == "done":
+                    state["reply_text"], state["info"] = a, b or {}
+                    break
+                if state["emotion"] is None:  # 最初のかたまりまでに感情の判定が終わっていなければ normal
+                    try:
+                        state["emotion"] = emotion_future.result(timeout=max(0.0, 1.2 - (time.time() - total_start)))
+                    except Exception:
+                        state["emotion"] = "normal"
+                emo = state["emotion"]
+                i = len(state["jobs"])
+                print(f"🤖 [区間{i + 1} ({emo})] ({time.time() - total_start:.2f}秒) Live の声 {a['dur']:.1f}秒: {b}")
+                fut = remote_executor.submit(render_segment_vc, i, a, b, clock, emo)
+                with cond:
+                    state["jobs"].append((emo, b, fut, a["dur"]))
+                    cond.notify_all()
+        except Exception as e:
+            state["error"] = e
+        finally:
+            with cond:
+                state["done"] = True
+                cond.notify_all()
+
+    threading.Thread(target=produce, daemon=True).start()
+    sent = 0
+    try:
+        # できた区間から順に送る（次のかたまりが区切られるのを待たない）
+        while True:
+            with cond:
+                cond.wait_for(lambda: sent < len(state["jobs"]) or state["done"])
+                if sent >= len(state["jobs"]):
+                    break
+                job = state["jobs"][sent]
+            yield sent, job
+            sent += 1
+        if state["error"]:
+            raise state["error"]
+    finally:
+        emotion, reply_text, info = state["emotion"], state["reply_text"], state["info"]
+        if info:
+            print(f"📡 Live: 接続 {info.get('connect_sec')}秒（予備の接続 {'使用' if info.get('spare_used') else 'なし'}）, "
+                  f"最初の声 {info.get('first_audio_sec')}秒")
+        if reply_text:
+            brain.log_turn(person_id, req.message, f"[{emotion or 'normal'}] {reply_text}")
+            threading.Thread(target=brain.maybe_update_memory, args=(gemini_client, GEMINI_MODEL, person_id),
+                             daemon=True).start()
+
 @app.post("/chat_stream")
 def chat_stream(req: ChatStreamRequest):
     t_send = time.time()
+
+    if VOICE_ENGINE == "live_vc" and colab_vc_ready:
+        def live_event_stream():
+            total_start = time.time()
+            print("\n" + "=" * 50)
+            print(f"👤 ユーザー発言: {req.message}（Live → 学習した声）")
+            print("=" * 50)
+            person_id = req.speaker_id if req.speaker_id in brain.list_people() else brain.GUEST_ID
+            try:
+                for i, (emotion, text, video_future, dur) in live_vc_stream(req, person_id, t_send):
+                    mp4 = video_future.result()
+                    print(f"📤 [区間{i + 1} 送信] ({time.time() - total_start:.2f}秒)")
+                    yield json.dumps({"type": "segment", "index": i, "emotion": emotion, "text": text, "duration": dur,
+                                      "video": base64.b64encode(mp4).decode("ascii")}) + "\n"
+                yield json.dumps({"type": "done"}) + "\n"
+            except Exception as e:
+                traceback.print_exc()
+                yield json.dumps({"type": "error", "detail": f"{type(e).__name__}: {e}"}, ensure_ascii=False) + "\n"
+            print(f"🏁 【全体の合計時間】: {time.time() - total_start:.2f}秒\n")
+        return StreamingResponse(live_event_stream(), media_type="application/x-ndjson")
 
     def event_stream():
         total_start = time.time()
