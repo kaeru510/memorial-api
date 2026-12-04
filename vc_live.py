@@ -11,6 +11,7 @@ vc_service.py を別プロセス（127.0.0.1:7870）で動かし、ここから�
   POST /api/vc/upload               model=学習したモデル(.pth), ref=見本の声(wav)
   POST /api/generate_from_audio_vc  audio=Live の声のかたまり(wav) → 変換 → 口パク動画(mp4)
 """
+import json
 import os
 import shutil
 import subprocess
@@ -206,10 +207,12 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
             with wave.open(temp_wav) as w:
                 return w.getnframes() / w.getframerate(), sec
 
+        tm = {"read": time.time() - t0}  # 時間の内訳（最初の動画までの時間を調べるため。X-Timing で返す）
         if turn_id:
             st = get_turn_state(turn_id, start_frame)
             with st["cond"]:
                 st["cond"].wait_for(lambda: st["next_index"] >= seg_index, timeout=15)
+                tm["order_wait"] = time.time() - t0 - tm["read"]
                 try:
                     duration, vc_sec = convert_to_file(st)
                     my_start = st["next_frame"]
@@ -222,13 +225,22 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
             my_start = start_frame
 
         out_mp4 = temp_wav.replace(".wav", ".mp4")
+        tm["vc"] = vc_sec
+        tm["vc_step"] = time.time() - t0 - tm["read"] - tm.get("order_wait", 0.0)
         try:
+            t_lock = time.time()
             with gpu_lock:
+                tm["gpu_wait"] = time.time() - t_lock
+                t_lip = time.time()
                 mp4_path = fast_process_pipeline(None, temp_wav, my_start, out_mp4, emotion or None, ramp_in, exact=True)
+                tm["lipsync"] = time.time() - t_lip
+            tm["total"] = time.time() - t0
+            tm["mp4_bytes"] = os.path.getsize(mp4_path)
             print(f"⚡ [声変換→動画 完了] 変換 {vc_sec:.2f}秒 | 合計 {time.time() - t0:.2f}秒 ({duration:.1f}秒の声)", flush=True)
             return FileResponse(
                 mp4_path, media_type="video/mp4", filename="final_output.mp4",
-                headers={"X-Audio-Duration": f"{duration:.3f}", "X-VC-Sec": f"{vc_sec:.3f}"},
+                headers={"X-Audio-Duration": f"{duration:.3f}", "X-VC-Sec": f"{vc_sec:.3f}",
+                         "X-Timing": json.dumps({k: round(v, 3) for k, v in tm.items()})},
                 background=BackgroundTask(lambda: os.path.exists(mp4_path) and os.remove(mp4_path)))
         finally:
             if os.path.exists(temp_wav):

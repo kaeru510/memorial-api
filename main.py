@@ -716,6 +716,9 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
     now = time.time()
     play_at = now + remote_sec_ema
     start_frame = round((clock["idle_time"] + (play_at - clock["t_send"])) * IDLE_FPS) % IDLE_TOTAL_FRAMES
+    tm = seg.setdefault("timing", {})  # 時間の内訳（質問が届いてからの秒）。最初の動画までの時間を調べるため
+    tm["post"] = round(now - clock["t_send"], 3)
+    tm["wav_bytes"] = len(seg["wav"])
     try:
         res = requests.post(
             f"{fetch_latest_colab_url()}/api/generate_from_audio_vc",
@@ -733,7 +736,14 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
         # 声は動画と別にブラウザへ送る。ブラウザが声をすき間なく続けて流し、動画は口の動きだけに使う。
         # 声を Colab から別に受け取るとトンネル（遅い）を通るデータが増えて最初の動画が約2秒遅れたので、
         # 動画の中の声をこの PC で取り出す（コマ数＝声の長さにしてあるので、声は欠けずに入っている）
-        return res.content, mp4_audio_b64(res.content)
+        tm["resp"] = round(time.time() - clock["t_send"], 3)
+        try:
+            tm["colab"] = json.loads(res.headers.get("X-Timing", "{}"))
+        except Exception:
+            pass
+        audio_b64 = mp4_audio_b64(res.content)
+        tm["audio_out"] = round(time.time() - clock["t_send"], 3)
+        return res.content, audio_b64
     except Exception as e:
         print(f"ℹ️ 声変換に失敗、今までの方式で合成: {e}")
         if text.strip():
@@ -759,17 +769,19 @@ def live_vc_stream(req, person_id, t_send):
                 if kind == "done":
                     state["reply_text"], state["info"] = a, b or {}
                     break
+                a["timing"] = {"seg_ready": round(time.time() - t_send, 3)}
                 if state["emotion"] is None:  # 最初のかたまりまでに感情の判定が終わっていなければ normal
                     try:
                         state["emotion"] = emotion_future.result(timeout=max(0.0, 1.2 - (time.time() - total_start)))
                     except Exception:
                         state["emotion"] = "normal"
+                a["timing"]["emo_done"] = round(time.time() - t_send, 3)
                 emo = state["emotion"]
                 i = len(state["jobs"])
                 print(f"🤖 [区間{i + 1} ({emo})] ({time.time() - total_start:.2f}秒) Live の声 {a['dur']:.1f}秒: {b}")
                 fut = remote_executor.submit(render_segment_vc, i, a, b, clock, emo)
                 with cond:
-                    state["jobs"].append((emo, b, fut, a["dur"]))
+                    state["jobs"].append((emo, b, fut, a["dur"], a["timing"]))
                     cond.notify_all()
         except Exception as e:
             state["error"] = e
@@ -814,13 +826,15 @@ def chat_stream(req: ChatStreamRequest):
             print("=" * 50)
             person_id = req.speaker_id if req.speaker_id in brain.list_people() else brain.GUEST_ID
             try:
-                for i, (emotion, text, video_future, dur) in live_vc_stream(req, person_id, t_send):
+                for i, (emotion, text, video_future, dur, timing) in live_vc_stream(req, person_id, t_send):
                     mp4, audio_b64 = video_future.result()
+                    timing["yield"] = round(time.time() - t_send, 3)
                     print(f"📤 [区間{i + 1} 送信] ({time.time() - total_start:.2f}秒)")
                     ev = {"type": "segment", "index": i, "emotion": emotion, "text": text, "duration": dur,
                           "video": base64.b64encode(mp4).decode("ascii")}
                     if audio_b64:
                         ev["audio"] = audio_b64  # 声は動画と別に、ブラウザですき間なく続けて流す
+                    ev["timing"] = timing
                     yield json.dumps(ev) + "\n"
                 yield json.dumps({"type": "done"}) + "\n"
             except Exception as e:
