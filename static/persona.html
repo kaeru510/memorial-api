@@ -32,6 +32,21 @@
   .meta { color: var(--sub); font-size: 13px; }
   .facts { margin: 8px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.7; }
   details summary { cursor: pointer; color: var(--sub); font-size: 13px; margin-top: 6px; }
+  h3.sec { font-size: 16px; margin: 4px 0 2px; }
+  .sec-lead { color: var(--sub); font-size: 13px; margin: 0 0 6px; }
+  .scale { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 8px; align-items: center; margin: 4px 0 10px; }
+  .scale .end { color: var(--sub); font-size: 12px; }
+  .scale .end.r { text-align: right; }
+  .scale .dots { display: flex; gap: 6px; }
+  .scale .dots button { width: 36px; height: 36px; padding: 0; border-radius: 50%; background: var(--field); border: 1px solid #555; color: var(--sub); font-weight: 600; }
+  .scale .dots button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .meter { display: grid; grid-template-columns: 9em 1fr 3em; gap: 6px 10px; align-items: center; font-size: 13px; }
+  .meter .bar { height: 8px; background: var(--field); border-radius: 4px; overflow: hidden; }
+  .meter .bar div { height: 100%; background: var(--accent); border-radius: 4px; }
+  .meter .pct { color: var(--sub); text-align: right; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; align-items: center; }
+  .chips button { padding: 6px 10px; font-size: 13px; }
+  @media (max-width: 560px) { .scale { grid-template-columns: 1fr; } .scale .end.r { text-align: left; } }
 </style>
 </head>
 <body>
@@ -41,8 +56,18 @@
   <p class="lead">アバターが誰として話すか（人格）と、誰と話すか（家族）を設定します。ここで入力した内容はこのパソコンの中だけに保存され、外部には公開されません。</p>
 
   <h2>1. 人格（アバターが誰として話すか）</h2>
-  <p class="lead">分かる範囲で答えてください。空欄があっても大丈夫です。保存すると、回答から話し方の設定が自動で作られます。</p>
-  <div class="card" id="questions"></div>
+  <p class="lead">本人のことを、家族が答えてください（本人でなくて大丈夫です）。何人で答えても、全部答えなくても大丈夫です。答えが増えるほど、その人らしい話し方になります。</p>
+  <div class="card">
+    <div class="meter" id="meter"></div>
+  </div>
+  <div class="card">
+    <div class="grid">
+      <div><label for="respondent">答える人の名前</label><input id="respondent" placeholder="例: ゆうせい"></div>
+      <div><label for="resprel">答える人の続柄（本人から見て）</label><input id="resprel" placeholder="例: 孫"></div>
+    </div>
+    <div class="chips" id="respondents"></div>
+  </div>
+  <div id="questions"></div>
   <div class="row">
     <button id="savePersona" onclick="savePersona()">回答を保存して人格を作る</button>
     <span class="status" id="personaStatus"></span>
@@ -74,26 +99,68 @@
 </div>
 
 <script>
-  let questions = [];
+  let questions = [], sections = [], responses = {}, scaleVals = {};
   const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+  function renderMeter(c) {
+    const rows = [["全体", c.all], ...sections.map(s => [s.label, c[s.id]])];
+    document.getElementById("meter").innerHTML = rows.map(([l, v]) =>
+      `<span>${esc(l)}</span><div class="bar"><div style="width:${v || 0}%"></div></div><span class="pct">${v || 0}%</span>`).join("");
+  }
+
+  function renderQuestions(answers) {
+    scaleVals = {};
+    document.getElementById("questions").innerHTML = sections.map(s => `
+      <div class="card"><h3 class="sec">${esc(s.label)}</h3><p class="sec-lead">${esc(s.lead)}</p>
+      ${questions.filter(q => q.section === s.id).map(q => {
+        const v = answers?.[q.id] ?? "";
+        if (q.type === "scale") {
+          if (v) scaleVals[q.id] = Number(v);
+          return `<label>${esc(q.label)}</label><div class="scale"><span class="end">1 = ${esc(q.lo)}</span>
+            <span class="dots" id="q_${q.id}">${[1, 2, 3, 4, 5].map(n =>
+              `<button type="button" class="${Number(v) === n ? "on" : ""}" onclick="pick('${q.id}', ${n})">${n}</button>`).join("")}</span>
+            <span class="end r">5 = ${esc(q.hi)}</span></div>`;
+        }
+        return `<label for="q_${q.id}">${esc(q.label)}</label>` + (q.multiline
+          ? `<textarea id="q_${q.id}" placeholder="${esc(q.placeholder)}">${esc(v)}</textarea>`
+          : `<input id="q_${q.id}" placeholder="${esc(q.placeholder)}" value="${esc(v)}">`);
+      }).join("")}</div>`).join("");
+  }
+
+  function pick(id, n) {  // 同じ数字をもう一度押すと取り消し（分からない）
+    scaleVals[id] = scaleVals[id] === n ? 0 : n;
+    document.querySelectorAll(`#q_${id} button`).forEach((b, i) => b.classList.toggle("on", scaleVals[id] === i + 1));
+  }
+
+  function renderRespondents() {
+    const names = Object.keys(responses);
+    document.getElementById("respondents").innerHTML = names.length
+      ? '<span class="status">答えた人:</span>' + names.map(n =>
+          `<button class="ghost" onclick='selectRespondent(${JSON.stringify(n)})'>${esc(n)}${responses[n].relation ? "（" + esc(responses[n].relation) + "）" : ""}の答えを開く</button>`).join("")
+      : '<span class="status">まだ誰も答えていません。</span>';
+  }
+
+  function selectRespondent(name) {
+    const r = responses[name] || {};
+    document.getElementById("respondent").value = name === "（名前なし）" ? "" : name;
+    document.getElementById("resprel").value = r.relation || "";
+    renderQuestions(r.answers || {});
+  }
 
   async function loadPersona() {
     const data = await (await fetch("/api/persona")).json();
-    questions = data.questions;
-    document.getElementById("questions").innerHTML = questions.map(q => `
-      <label for="q_${q.id}">${esc(q.label)}</label>
-      ${q.multiline
-        ? `<textarea id="q_${q.id}" placeholder="${esc(q.placeholder)}">${esc(data.answers?.[q.id])}</textarea>`
-        : `<input id="q_${q.id}" placeholder="${esc(q.placeholder)}" value="${esc(data.answers?.[q.id])}">`}`).join("");
+    questions = data.questions; sections = data.sections; responses = data.responses || {};
+    renderMeter(data.completeness || {}); renderRespondents(); renderQuestions({});
     document.getElementById("personaPrompt").value = data.prompt || "";
     if (data.updated) document.getElementById("personaStatus").innerText = `最終更新: ${data.updated}`;
   }
 
   function collectAnswers() {
     const a = {};
-    for (const q of questions) a[q.id] = document.getElementById(`q_${q.id}`).value;
+    for (const q of questions) a[q.id] = q.type === "scale" ? (scaleVals[q.id] || 0) : document.getElementById(`q_${q.id}`).value;
     return a;
   }
+  const who = () => ({ respondent: document.getElementById("respondent").value.trim(), relation: document.getElementById("resprel").value.trim() });
 
   async function postPersona(body, label) {
     const btn = document.getElementById("savePersona");
@@ -104,12 +171,16 @@
       if (!res.ok) throw new Error((await res.json()).detail || "保存に失敗しました");
       const data = await res.json();
       document.getElementById("personaPrompt").value = data.prompt;
+      responses = data.responses || responses; renderRespondents(); renderMeter(data.completeness || {});
       st.innerText = `保存しました（${data.updated}）。次の会話から反映されます。`;
     } catch (e) { st.innerText = `エラー: ${e.message}`; }
     finally { btn.disabled = false; }
   }
-  const savePersona = () => postPersona({ answers: collectAnswers() }, "人格を作っています（10秒ほど）...");
-  const savePromptOnly = () => postPersona({ answers: collectAnswers(), prompt: document.getElementById("personaPrompt").value }, "保存しています...");
+  const savePersona = () => {
+    if (!who().respondent && !confirm("答える人の名前が空です。名前なしで保存しますか？")) return;
+    postPersona({ answers: collectAnswers(), ...who() }, "人格を作っています（10秒ほど）...");
+  };
+  const savePromptOnly = () => postPersona({ answers: collectAnswers(), ...who(), prompt: document.getElementById("personaPrompt").value }, "保存しています...");
 
   async function loadPeople() {
     const people = await (await fetch("/api/people")).json();

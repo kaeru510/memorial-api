@@ -1163,6 +1163,8 @@ def api_voices_select(req: VoiceSelectRequest):
 class PersonaRequest(BaseModel):
     answers: dict
     prompt: str = ""   # 人物設定を手で直した場合はこれをそのまま使う（空なら回答から作り直す）
+    respondent: str = ""  # 答えた家族の名前（家族ごとに回答を残す）
+    relation: str = ""    # 答えた家族の続柄（本人から見て）
 
 class PersonRequest(BaseModel):
     id: str = ""
@@ -1173,11 +1175,13 @@ class PersonRequest(BaseModel):
 
 @app.get("/api/persona")
 def api_get_persona():
-    return {"questions": brain.PERSONA_QUESTIONS, **brain.get_persona()}
+    data = brain.get_persona()
+    return {"questions": brain.PERSONA_QUESTIONS, "sections": brain.PERSONA_SECTIONS, **data,
+            "completeness": brain.completeness(data["responses"])}
 
 @app.post("/api/persona")
 def api_set_persona(req: PersonaRequest):
-    return brain.save_persona(gemini_client, GEMINI_MODEL, req.answers, req.prompt or None)
+    return brain.save_persona(gemini_client, GEMINI_MODEL, req.answers, req.prompt or None, req.respondent, req.relation)
 
 @app.get("/api/people")
 def api_people():

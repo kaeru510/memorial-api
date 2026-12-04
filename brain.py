@@ -29,19 +29,48 @@ RECENT_TURNS_IN_HISTORY = 12  # 起動し直したときに会話の流れとし
 _lock = threading.Lock()
 version = {"n": 0}  # 人格・記憶が変わったら増やす（会話セッションを作り直す合図）
 
-# 回答しやすさを優先した質問（空欄でもよい）
-PERSONA_QUESTIONS = [
-    {"id": "name", "label": "名前（呼ばれ方も）", "placeholder": "例: 山田 太郎（みんなからは たろうさん と呼ばれる）"},
-    {"id": "profile", "label": "年齢・生まれ・住んでいる所", "placeholder": "例: 1940年生まれ、静岡県出身。ずっと浜松で暮らしている"},
-    {"id": "first_person", "label": "一人称と話し方（方言・敬語かどうか）", "placeholder": "例: 一人称は わし。遠州弁で、家族にはくだけた話し方"},
-    {"id": "catchphrases", "label": "口癖・よく言う言葉", "placeholder": "例: まあ、ええら / なんとかなるで", "multiline": True},
-    {"id": "personality", "label": "性格", "placeholder": "例: 穏やかで世話好き、でも頑固なところもある", "multiline": True},
-    {"id": "likes", "label": "好きなこと・趣味・好きな食べ物", "placeholder": "例: 釣り、相撲を見ること、うなぎ", "multiline": True},
-    {"id": "values", "label": "大切にしていること・よく言っていた教え", "placeholder": "例: 人には親切にしろ、と よく言っていた", "multiline": True},
-    {"id": "history", "label": "人生の主な出来事・仕事・思い出", "placeholder": "例: 40年 大工をしていた。若いころ東京で修行した", "multiline": True},
-    {"id": "family", "label": "家族のこと（誰がいるか、関係）", "placeholder": "例: 妻の花子、娘が二人、孫が三人", "multiline": True},
-    {"id": "examples", "label": "実際に言いそうなセリフ（3つほど）", "placeholder": "例: おう、よう来たな / ちゃんと飯食っとるか？", "multiline": True},
+# 質問は家族が答える（本人でなくてよい）。全部答えなくてよく、答えた分だけ人物設定が詳しくなる。
+# type: scale = 1〜5 で選ぶ（lo が 1、hi が 5 の意味）、text = 書いて答える。weight = 充実度のメーターでの重み
+# （その人らしさに効く質問ほど重い。2026-12-04 山田さんと決めた基本の質問）
+PERSONA_SECTIONS = [
+    {"id": "core", "label": "その人らしさの芯", "lead": "できればここは全部答えてください"},
+    {"id": "style", "label": "話し方・態度", "lead": "近いと思う数字を選んでください（分からなければ空のまま）"},
+    {"id": "scene", "label": "こんなとき何と言う？", "lead": "短くてよいので、言いそうな言葉をそのまま書いてください"},
+    {"id": "life", "label": "人生・好きなもの", "lead": "分かる範囲で（任意）"},
 ]
+_S = lambda i, label, lo, hi: {"id": i, "section": "style", "type": "scale", "label": label, "lo": lo, "hi": hi, "weight": 1}
+_T = lambda i, sec, label, ph, w=1, ml=True: {"id": i, "section": sec, "type": "text", "label": label, "placeholder": ph,
+                                              "weight": w, "multiline": ml}
+PERSONA_QUESTIONS = [
+    _T("name", "core", "名前（呼ばれ方も）", "例: 山田 太郎（みんなからは たろうさん と呼ばれる）", 2, False),
+    _T("first_person", "core", "一人称", "例: わし", 3, False),
+    _T("catchphrases", "core", "口癖・よく言う言葉", "例: まあ、ええら / なんとかなるで", 3),
+    _T("dialect", "core", "方言・語尾の特徴", "例: 遠州弁。〜だら、〜だで", 3),
+    _T("call_names", "core", "家族それぞれの呼び方", "例: 孫のゆうせい → ゆうちゃん、娘の花子 → はな", 2),
+    _T("examples", "core", "言いそうなセリフ（3つほど）", "例: おう、よう来たな / ちゃんと飯食っとるか？", 3),
+    _S("talkative", "よくしゃべるか", "無口", "おしゃべり"),
+    _S("jokes", "冗談・ダジャレを言うか", "言わない", "よく言う"),
+    _S("long_talk", "話が長い・脱線するか", "短く済ませる", "長い・脱線する"),
+    _S("old_stories", "昔の話をするか", "しない", "よくする"),
+    _S("advice", "説教・アドバイスをしがちか", "しない", "よくする"),
+    _S("sweet", "話しかける人（孫など）に甘いか", "厳しい", "甘い"),
+    _S("expressive", "気持ちが声や顔に出るか", "出ない", "すぐ出る"),
+    _S("asks_back", "相手に質問を返すか", "返さない", "よく聞いてくる"),
+    _S("stubborn", "頑固か", "柔らかい", "頑固"),
+    _S("polite", "話し方のていねいさ", "くだけている", "ていねい"),
+    _T("scene_bad_test", "scene", "孫が「テストで悪い点だった」と言ったら", "例: なに、気にすんな。次がんばりゃええ", 2),
+    _T("scene_long_time", "scene", "「久しぶり、元気？」と言われたら", "例: おう、元気元気。おまえこそ痩せたんじゃないか", 2),
+    _T("scene_praised", "scene", "ほめられたら", "例: よせやい、照れるがね", 2),
+    _T("scene_worry", "scene", "悩みを相談されたら", "例: まあ座れ。ゆっくり話してみ", 2),
+    _T("scene_bye", "scene", "別れぎわ・電話を切るとき", "例: 気をつけて帰れよ。またおいで", 2),
+    _T("profile", "life", "年齢・生まれ・住んでいる所", "例: 1940年生まれ、静岡県出身。ずっと浜松で暮らしている", 1, False),
+    _T("personality", "life", "性格（ひとことで）", "例: 穏やかで世話好き、でも頑固なところもある"),
+    _T("likes", "life", "好きなこと・趣味・好きな食べ物", "例: 釣り、相撲を見ること、うなぎ"),
+    _T("values", "life", "大切にしていること・よく言う教え", "例: 人には親切にしろ、と よく言っている"),
+    _T("history", "life", "人生の主な出来事・仕事・思い出", "例: 40年 大工をしていた。若いころ東京で修行した"),
+    _T("family", "life", "家族のこと（誰がいるか、関係）", "例: 妻の花子、娘が二人、孫が三人"),
+]
+_QMAP = {q["id"]: q for q in PERSONA_QUESTIONS}
 
 
 def _read(path, default):
@@ -67,34 +96,79 @@ def _bump():
 # ----------------------------------------------------------------------------
 # 人格
 # ----------------------------------------------------------------------------
+def _answered(v):
+    return v not in (None, "", 0) and str(v).strip() != ""
+
+
 def get_persona():
-    return _read(PERSONA_PATH, {"answers": {}, "prompt": "", "updated": None})
+    data = _read(PERSONA_PATH, {"answers": {}, "prompt": "", "updated": None})
+    # 前の形（答えた人の区別なし）の回答は「（名前なし）」の回答として扱う
+    data.setdefault("responses", {})
+    if data.get("answers") and not data["responses"]:
+        data["responses"]["（名前なし）"] = {"name": "（名前なし）", "relation": "", "answers": data["answers"], "updated": data.get("updated")}
+    return data
 
 
-def build_persona_prompt(client, model, answers):
-    """回答から人物設定の文章を Gemini に作らせる（回答にない事実は作らせない）"""
-    qa = "\n".join(f"- {q['label']}: {answers.get(q['id'], '').strip() or '（未回答）'}" for q in PERSONA_QUESTIONS)
+def completeness(responses):
+    """充実度: 種類ごとに、誰か1人でも答えた質問の重みの割合（0〜100）"""
+    done = {q["id"] for r in responses.values() for q in PERSONA_QUESTIONS if _answered(r.get("answers", {}).get(q["id"]))}
+    out = {}
+    for s in PERSONA_SECTIONS:
+        qs = [q for q in PERSONA_QUESTIONS if q["section"] == s["id"]]
+        out[s["id"]] = round(100 * sum(q["weight"] for q in qs if q["id"] in done) / sum(q["weight"] for q in qs))
+    allw = sum(q["weight"] for q in PERSONA_QUESTIONS)
+    out["all"] = round(100 * sum(q["weight"] for q in PERSONA_QUESTIONS if q["id"] in done) / allw)
+    return out
+
+
+def _format_answer(q, v):
+    if q["type"] == "scale":
+        return f"{int(v)}/5（1={q['lo']}、5={q['hi']}）"
+    return str(v).strip()
+
+
+def build_persona_prompt(client, model, responses):
+    """家族の回答から人物設定の文章を Gemini に作らせる（回答にない事実は作らせない）"""
+    blocks = []
+    for r in responses.values():
+        a = r.get("answers", {})
+        lines = [f"- {q['label']}: {_format_answer(q, a[q['id']])}" for q in PERSONA_QUESTIONS if _answered(a.get(q["id"]))]
+        if lines:
+            who = r.get("name") or "（名前なし）"
+            blocks.append(f"■ 答えた人: {who}{'（' + r['relation'] + '）' if r.get('relation') else ''}\n" + "\n".join(lines))
     instruction = (
-        "以下はある実在の人物についての質問と回答です。この人物になりきって会話するための人物設定を作ってください。\n"
+        "以下はある実在の人物について、その家族が答えた質問と回答です（家族ごとに分けてあります）。"
+        "この人物になりきって会話するための人物設定を作ってください。\n"
         "条件:\n"
         "・回答に書かれていない事実（経歴・家族・出来事）は作らない。未回答の項目は書かない\n"
-        "・一人称、話し方（方言・語尾）、口癖、性格、価値観、好きなもの、人生の背景、家族、話し方の例を含める\n"
-        "・箇条書きで、400〜800字程度。前置きや説明文は不要で、設定だけを書く\n\n"
-        f"{qa}"
+        "・1〜5の数字の回答は、数字ではなく話し方・態度の特徴として言葉で書く（例: 冗談 5/5 → よく冗談を言う）\n"
+        "・家族で答えが違うときは、両方を残す（例: 孫には甘いが、娘には厳しい）\n"
+        "・一人称、話し方（方言・語尾）、口癖、性格、価値観、好きなもの、人生の背景、家族、場面ごとの言い方の例を含める\n"
+        "・箇条書きで、400〜900字程度。前置きや説明文は不要で、設定だけを書く\n\n"
+        + "\n\n".join(blocks)
     )
     from google.genai import types
     res = client.models.generate_content(model=model, contents=instruction,
-                                         config=types.GenerateContentConfig(temperature=0.3, max_output_tokens=1200))
+                                         config=types.GenerateContentConfig(temperature=0.3, max_output_tokens=1500))
     return (res.text or "").strip()
 
 
-def save_persona(client, model, answers, prompt_override=None):
-    prompt = prompt_override.strip() if prompt_override else build_persona_prompt(client, model, answers)
-    data = {"answers": answers, "prompt": prompt, "updated": time.strftime("%Y-%m-%d %H:%M")}
+def save_persona(client, model, answers, prompt_override=None, respondent="", relation=""):
+    """respondent（答えた家族の名前）ごとに回答を残し、全員の回答から人物設定を作る"""
+    data = get_persona()
+    responses = data["responses"]
+    key = (respondent or "").strip() or "（名前なし）"
+    responses[key] = {"name": key, "relation": (relation or "").strip(),
+                      "answers": {k: v for k, v in answers.items() if k in _QMAP}, "updated": time.strftime("%Y-%m-%d %H:%M")}
+    prompt = prompt_override.strip() if prompt_override else build_persona_prompt(client, model, responses)
+    merged = {}
+    for r in responses.values():  # 前の形との互換用（後から答えた人の答えを優先）
+        merged.update({k: v for k, v in r["answers"].items() if _answered(v)})
+    data = {"answers": merged, "responses": responses, "prompt": prompt, "updated": time.strftime("%Y-%m-%d %H:%M")}
     with _lock:
         _write(PERSONA_PATH, data)
         _bump()
-    return data
+    return {**data, "completeness": completeness(responses)}
 
 
 # ----------------------------------------------------------------------------
