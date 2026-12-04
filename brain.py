@@ -127,8 +127,9 @@ def _format_answer(q, v):
     return str(v).strip()
 
 
-def build_persona_prompt(client, model, responses):
-    """家族の回答から人物設定の文章を Gemini に作らせる（回答にない事実は作らせない）"""
+def build_persona_prompt(client, model, responses, extra=""):
+    """家族の回答から人物設定の文章を Gemini に作らせる（回答にない事実は作らせない）。
+    extra = AI の追加の質問への答えと、セリフの判定（_extra_text）"""
     blocks = []
     for r in responses.values():
         a = r.get("answers", {})
@@ -144,8 +145,11 @@ def build_persona_prompt(client, model, responses):
         "・1〜5の数字の回答は、数字ではなく話し方・態度の特徴として言葉で書く（例: 冗談 5/5 → よく冗談を言う）\n"
         "・家族で答えが違うときは、両方を残す（例: 孫には甘いが、娘には厳しい）\n"
         "・一人称、話し方（方言・語尾）、口癖、性格、価値観、好きなもの、人生の背景、家族、場面ごとの言い方の例を含める\n"
+        "・家族が直した本当の言い方がある場合は、それを最も重く見て、話し方の例にそのまま入れる\n"
+        "・セリフの判定の場面は AI が想像したもので、場面に出てくる人物や出来事は事実として扱わない（話し方の手がかりにだけ使う）\n"
+        "・場面ごとの言い方の例は、家族が書いた・直した・⭕にしたセリフだけを使い、新しく作らない\n"
         "・箇条書きで、400〜900字程度。前置きや説明文は不要で、設定だけを書く\n\n"
-        + "\n\n".join(blocks)
+        + "\n\n".join(blocks) + ("\n\n" + extra if extra else "")
     )
     from google.genai import types
     res = client.models.generate_content(model=model, contents=instruction,
@@ -153,22 +157,133 @@ def build_persona_prompt(client, model, responses):
     return (res.text or "").strip()
 
 
-def save_persona(client, model, answers, prompt_override=None, respondent="", relation=""):
-    """respondent（答えた家族の名前）ごとに回答を残し、全員の回答から人物設定を作る"""
-    data = get_persona()
-    responses = data["responses"]
-    key = (respondent or "").strip() or "（名前なし）"
-    responses[key] = {"name": key, "relation": (relation or "").strip(),
-                      "answers": {k: v for k, v in answers.items() if k in _QMAP}, "updated": time.strftime("%Y-%m-%d %H:%M")}
-    prompt = prompt_override.strip() if prompt_override else build_persona_prompt(client, model, responses)
+def _extra_text(data):
+    """AI の追加の質問への答えと、セリフの判定（⭕❌・直し）を人物設定づくりに渡す形にする"""
+    parts = []
+    ex = [e for e in data.get("extra", []) if (e.get("a") or "").strip()]
+    if ex:
+        parts.append("■ 追加の質問への家族の答え\n" + "\n".join(
+            f"- {e['q']}: {e['a'].strip()}（{e.get('respondent') or '家族'}）" for e in ex))
+    fb = data.get("feedback", [])
+    good = [f for f in fb if f.get("ok")]
+    fixed = [f for f in fb if not f.get("ok") and (f.get("correction") or "").strip()]
+    bad = [f for f in fb if not f.get("ok") and not (f.get("correction") or "").strip()]
+    if good:
+        parts.append("■ 家族が「この人らしい」と判定したセリフ\n" + "\n".join(f"- {f['scene']} → {f['line']}" for f in good))
+    if fixed:
+        parts.append("■ 家族が直した本当の言い方（最も大事な手がかり）\n" + "\n".join(
+            f"- {f['scene']} → 本当は: {f['correction'].strip()}（AI の案「{f['line']}」は違う）" for f in fixed))
+    if bad:
+        parts.append("■ 家族が「この人らしくない」と判定したセリフ（こうは言わない）\n" + "\n".join(f"- {f['scene']} → {f['line']}" for f in bad))
+    return "\n\n".join(parts)
+
+
+def _rebuild(client, model, data, prompt_override=None):
+    prompt = prompt_override.strip() if prompt_override else build_persona_prompt(client, model, data["responses"], _extra_text(data))
     merged = {}
-    for r in responses.values():  # 前の形との互換用（後から答えた人の答えを優先）
+    for r in data["responses"].values():  # 前の形との互換用（後から答えた人の答えを優先）
         merged.update({k: v for k, v in r["answers"].items() if _answered(v)})
-    data = {"answers": merged, "responses": responses, "prompt": prompt, "updated": time.strftime("%Y-%m-%d %H:%M")}
+    data.update(answers=merged, prompt=prompt, updated=time.strftime("%Y-%m-%d %H:%M"))
     with _lock:
         _write(PERSONA_PATH, data)
         _bump()
-    return {**data, "completeness": completeness(responses)}
+    return {**data, "completeness": completeness(data["responses"])}
+
+
+def save_persona(client, model, answers, prompt_override=None, respondent="", relation=""):
+    """respondent（答えた家族の名前）ごとに回答を残し、全員の回答から人物設定を作る"""
+    data = get_persona()
+    key = (respondent or "").strip() or "（名前なし）"
+    data["responses"][key] = {"name": key, "relation": (relation or "").strip(),
+                              "answers": {k: v for k, v in answers.items() if k in _QMAP}, "updated": time.strftime("%Y-%m-%d %H:%M")}
+    return _rebuild(client, model, data, prompt_override)
+
+
+# ----------------------------------------------------------------------------
+# AI が答えから追加の質問を考える ／ この人らしいセリフを作って家族に判定してもらう
+# ----------------------------------------------------------------------------
+_AVOID = "病気・けが・お金・亡くなった人・離婚や争いごと・政治や宗教のような、家族が答えにくい話題は聞かない"
+
+
+def _ask_json(client, model, instruction, max_tokens=1200):
+    from google.genai import types
+    res = client.models.generate_content(model=model, contents=instruction, config=types.GenerateContentConfig(
+        temperature=0.7, max_output_tokens=max_tokens, response_mime_type="application/json"))
+    return json.loads(res.text or "[]")
+
+
+def _known(data):
+    lines = []
+    for r in data["responses"].values():
+        a = r.get("answers", {})
+        lines += [f"- {q['label']}: {_format_answer(q, a[q['id']])}" for q in PERSONA_QUESTIONS if _answered(a.get(q["id"]))]
+    return "\n".join(lines) + ("\n\n" + _extra_text(data) if _extra_text(data) else "")
+
+
+def ai_followups(client, model, n=5):
+    """今の答えを読んで、この人らしく話すためにまだ足りない情報を聞く質問を n 個作る"""
+    data = get_persona()
+    asked = [q["label"] for q in PERSONA_QUESTIONS] + [e["q"] for e in data.get("extra", [])]
+    instruction = (
+        "ある実在の人物になりきって家族と会話する AI を作っています。以下は家族が答えたその人物の情報です。\n"
+        f"その人らしい話し方・考え方・反応を再現するために、まだ足りない情報を聞く質問を {n} 個作ってください。\n"
+        "条件:\n"
+        "・家族が答えやすい、具体的で短い質問にする（はい/いいえで終わらない）\n"
+        "・答えに出てきたこと（仕事、趣味、家族など）を掘り下げる質問を半分以上にする\n"
+        "・話し方（言い回し、相づち、笑い方、怒り方、ほめ方）が分かる質問を必ず含める\n"
+        f"・{_AVOID}\n"
+        "・すでに聞いた質問と同じことは聞かない\n"
+        '・出力は JSON の配列で、各要素は {"q": 質問, "why": この質問で何が分かるか（20字以内）}\n\n'
+        f"【すでに聞いた質問】\n" + "\n".join(f"- {a}" for a in asked) + f"\n\n【分かっている情報】\n{_known(data) or '（まだ何もない）'}"
+    )
+    items = _ask_json(client, model, instruction)
+    return [{"q": str(i.get("q", "")).strip(), "why": str(i.get("why", "")).strip()} for i in items if i.get("q")][:n]
+
+
+def add_extra(client, model, items, respondent="", relation=""):
+    """追加の質問への答え（items = [{q, a}]）を残して人物設定を作り直す"""
+    data = get_persona()
+    data.setdefault("extra", [])
+    for it in items:
+        if (it.get("a") or "").strip():
+            data["extra"].append({"q": it["q"], "a": it["a"].strip(), "respondent": respondent, "relation": relation,
+                                  "time": time.strftime("%Y-%m-%d %H:%M")})
+    return _rebuild(client, model, data)
+
+
+def ai_lines(client, model, n=3):
+    """今の人物設定から「この人ならこう言いそう」というセリフを n 個作る（家族に ⭕❌ で判定してもらう）"""
+    data = get_persona()
+    judged = [f["scene"] for f in data.get("feedback", [])]
+    instruction = (
+        "以下の人物設定の人になりきってください。家族が話しかけてくるいろいろな場面を想像し、"
+        f"その人が実際に言いそうな返事を {n} 個作ってください。\n"
+        "条件:\n"
+        "・場面は日常のよくあるもの（あいさつ、報告、相談、雑談、ほめられた、心配された など）から、毎回ちがう種類を選ぶ\n"
+        "・返事は話し言葉で1〜2文。一人称・方言・口癖など、設定にある特徴を使う\n"
+        "・設定にない事実（経歴・出来事）は作らない。話しかける人は設定に出てくる家族だけにし、"
+        "いなければ「家族」とだけ書く（息子・嫁などを勝手に作らない）\n"
+        "・相手の呼び方は設定にある呼び方を使う。分からなければ名前で呼ばない（本人のあだ名で相手を呼ばない）\n"
+        f"・{_AVOID}\n"
+        "・すでに判定してもらった場面と同じものは作らない\n"
+        '・出力は JSON の配列で、各要素は {"scene": 家族が言ったこと（例: 孫「テストで100点とったよ」）, "line": その人の返事}\n\n'
+        f"【人物設定】\n{data.get('prompt') or _known(data) or '（まだない）'}\n\n【すでに判定した場面】\n" + ("\n".join(judged) or "なし")
+    )
+    items = _ask_json(client, model, instruction)
+    return [{"scene": str(i.get("scene", "")).strip(), "line": str(i.get("line", "")).strip()} for i in items if i.get("line")][:n]
+
+
+def add_feedback(client, model, items, respondent="", relation=""):
+    """セリフの判定（items = [{scene, line, ok, correction}]）を残して人物設定を作り直す"""
+    data = get_persona()
+    data.setdefault("feedback", [])
+    for it in items:
+        if it.get("ok") is None:
+            continue
+        data["feedback"].append({"scene": it["scene"], "line": it["line"], "ok": bool(it["ok"]),
+                                 "correction": (it.get("correction") or "").strip(), "respondent": respondent,
+                                 "relation": relation, "time": time.strftime("%Y-%m-%d %H:%M")})
+    return _rebuild(client, model, data)
 
 
 # ----------------------------------------------------------------------------

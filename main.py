@@ -1184,6 +1184,29 @@ def api_get_persona():
 def api_set_persona(req: PersonaRequest):
     return brain.save_persona(gemini_client, GEMINI_MODEL, req.answers, req.prompt or None, req.respondent, req.relation)
 
+class PersonaExtraRequest(BaseModel):
+    items: list           # 追加の質問: [{q, a}] ／ セリフの判定: [{scene, line, ok, correction}]
+    respondent: str = ""
+    relation: str = ""
+
+@app.post("/api/persona/followups")
+def api_persona_followups():
+    """AI が今の答えから、次に聞くとよい質問を作る"""
+    return {"questions": brain.ai_followups(gemini_client, GEMINI_MODEL)}
+
+@app.post("/api/persona/extra")
+def api_persona_extra(req: PersonaExtraRequest):
+    return brain.add_extra(gemini_client, GEMINI_MODEL, req.items, req.respondent, req.relation)
+
+@app.post("/api/persona/lines")
+def api_persona_lines():
+    """AI が「この人ならこう言いそう」というセリフを作る（家族が ⭕❌ で判定する）"""
+    return {"lines": brain.ai_lines(gemini_client, GEMINI_MODEL)}
+
+@app.post("/api/persona/feedback")
+def api_persona_feedback(req: PersonaExtraRequest):
+    return brain.add_feedback(gemini_client, GEMINI_MODEL, req.items, req.respondent, req.relation)
+
 @app.get("/api/people")
 def api_people():
     return brain.list_people()

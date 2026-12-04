@@ -73,6 +73,26 @@
     <span class="status" id="personaStatus"></span>
   </div>
   <div class="card">
+    <h3 class="sec">AI からの質問</h3>
+    <p class="sec-lead">今までの答えを読んで、AI がもっと知りたいことを聞きます。答えられるものだけで大丈夫です。</p>
+    <div id="followups"></div>
+    <div class="row">
+      <button class="ghost" id="btnFollow" onclick="askFollowups()">AI に質問を考えてもらう</button>
+      <button id="btnSaveFollow" onclick="saveFollowups()" style="display:none">答えを保存</button>
+      <span class="status" id="followStatus"></span>
+    </div>
+  </div>
+  <div class="card">
+    <h3 class="sec">この人らしい？</h3>
+    <p class="sec-lead">AI が「この人ならこう言いそう」というセリフを作ります。らしければ ⭕、違えば ❌（本当の言い方が分かれば書いてください。一番の手がかりになります）。</p>
+    <div id="lines"></div>
+    <div class="row">
+      <button class="ghost" id="btnLines" onclick="askLines()">セリフを作ってもらう</button>
+      <button id="btnSaveLines" onclick="saveLines()" style="display:none">判定を保存</button>
+      <span class="status" id="linesStatus"></span>
+    </div>
+  </div>
+  <div class="card">
     <label for="personaPrompt">作られた人物設定（必要なら直接直して保存できます）</label>
     <textarea id="personaPrompt" style="min-height:220px" placeholder="まだ作られていません"></textarea>
     <div class="row">
@@ -161,6 +181,62 @@
     return a;
   }
   const who = () => ({ respondent: document.getElementById("respondent").value.trim(), relation: document.getElementById("resprel").value.trim() });
+
+  // ---- AI からの質問 ／ この人らしい？ ----
+  let follows = [], lines = [], judge = {};
+  async function callApi(url, body, btnId, stId, msg) {
+    const btn = document.getElementById(btnId), st = document.getElementById(stId);
+    btn.disabled = true; st.innerText = msg;
+    try {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+      if (!res.ok) throw new Error((await res.json()).detail || "失敗しました");
+      st.innerText = ""; return await res.json();
+    } catch (e) { st.innerText = `エラー: ${e.message}`; return null; }
+    finally { btn.disabled = false; }
+  }
+  function afterSave(data, stId) {
+    document.getElementById("personaPrompt").value = data.prompt;
+    renderMeter(data.completeness || {});
+    document.getElementById(stId).innerText = `保存して人格を作り直しました（${data.updated}）`;
+  }
+  async function askFollowups() {
+    const d = await callApi("/api/persona/followups", {}, "btnFollow", "followStatus", "考えています...");
+    if (!d) return;
+    follows = d.questions;
+    document.getElementById("followups").innerHTML = follows.map((q, i) =>
+      `<label for="f_${i}">${esc(q.q)} <span class="status">（${esc(q.why)}）</span></label><textarea id="f_${i}"></textarea>`).join("");
+    document.getElementById("btnSaveFollow").style.display = follows.length ? "" : "none";
+  }
+  async function saveFollowups() {
+    const items = follows.map((q, i) => ({ q: q.q, a: document.getElementById(`f_${i}`).value }));
+    const d = await callApi("/api/persona/extra", { items, ...who() }, "btnSaveFollow", "followStatus", "保存しています...");
+    if (d) { afterSave(d, "followStatus"); document.getElementById("followups").innerHTML = ""; document.getElementById("btnSaveFollow").style.display = "none"; }
+  }
+  async function askLines() {
+    const d = await callApi("/api/persona/lines", {}, "btnLines", "linesStatus", "作っています...");
+    if (!d) return;
+    lines = d.lines; judge = {};
+    document.getElementById("lines").innerHTML = lines.map((l, i) => `
+      <div class="person"><div class="meta">${esc(l.scene)}</div><div style="margin:6px 0 4px">→ ${esc(l.line)}</div>
+        <div class="row" style="margin-top:6px">
+          <button class="ghost" id="ok_${i}" onclick="judgeLine(${i}, true)">⭕ らしい</button>
+          <button class="ghost" id="ng_${i}" onclick="judgeLine(${i}, false)">❌ 違う</button>
+        </div>
+        <input id="fix_${i}" placeholder="本当はこう言う（分かれば）" style="display:none;margin-top:8px"></div>`).join("");
+    document.getElementById("btnSaveLines").style.display = lines.length ? "" : "none";
+  }
+  function judgeLine(i, ok) {
+    judge[i] = ok;
+    document.getElementById(`ok_${i}`).style.background = ok ? "var(--accent)" : "";
+    document.getElementById(`ng_${i}`).style.background = ok ? "" : "#a33";
+    document.getElementById(`fix_${i}`).style.display = ok ? "none" : "";
+  }
+  async function saveLines() {
+    const items = lines.map((l, i) => ({ ...l, ok: i in judge ? judge[i] : null, correction: document.getElementById(`fix_${i}`).value }));
+    if (!items.some(x => x.ok !== null)) { document.getElementById("linesStatus").innerText = "⭕ か ❌ を選んでください"; return; }
+    const d = await callApi("/api/persona/feedback", { items, ...who() }, "btnSaveLines", "linesStatus", "保存しています...");
+    if (d) { afterSave(d, "linesStatus"); document.getElementById("lines").innerHTML = ""; document.getElementById("btnSaveLines").style.display = "none"; }
+  }
 
   async function postPersona(body, label) {
     const btn = document.getElementById("savePersona");
