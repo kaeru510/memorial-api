@@ -187,7 +187,8 @@ def classify_emotion(message):
     try:
         r = gemini_client.models.generate_content(
             model=GEMINI_MODEL, contents=EMOTION_PROMPT + message,
-            config=types.GenerateContentConfig(temperature=0, max_output_tokens=5))
+            # 5 だと calm が cal で切れて normal になっていた（2026-12-04）
+            config=types.GenerateContentConfig(temperature=0, max_output_tokens=12))
         m = re.search(r"happy|calm|sad|normal", (r.text or "").lower())
         return normalize_emotion(m.group(0)) if m else "normal"
     except Exception:
