@@ -474,6 +474,12 @@ def setup_avatar(face_img_path):
                 x2 = min(width, s[2] + pads[3])
                 coords.append([int(y1), int(y2), int(x1), int(x2)])
 
+        # face_detection は読み込み時に cudnn.benchmark をオンにする。オンのままだと、口パクで入力のコマ数が
+        # 変わるたびに計算方法を探し直し、モデル計算が 0.05秒→0.5〜0.8秒に遅くなる（声のかたまりは毎回長さが違う）。
+        # 顔検出が終わったらオフに戻す（2026-12-04 計測）
+        del detector
+        torch.backends.cudnn.benchmark = False
+
         CACHE_FILE = "/content/base_avatar_cache.npz"
         np.savez_compressed(CACHE_FILE, coords=np.array(coords), fps=fps)
 
@@ -652,6 +658,7 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
     coords = [cached_coords[(start_frame + idx) % total_cached] for idx in range(num_frames)]
 
     t_gpu = time.time()
+    t_fwd = t_cpu = t_blend = 0.0  # 推論の内訳（モデル計算・GPU→CPU・顔への貼り付け）
     for i in range(0, num_frames, wav2lip_batch_size):
         batch_mels = mel_chunks[i:i + wav2lip_batch_size]
         batch_c = coords[i:i + wav2lip_batch_size]
@@ -661,11 +668,18 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
         img_tensor = src_tensor[indices]
         mel_tensor = torch.FloatTensor(np.array(batch_mels)).unsqueeze(1).to(device)
 
+        _t = time.time()
         with torch.no_grad():
             with torch.amp.autocast('cuda', enabled=(device == 'cuda')):
                 pred = model(mel_tensor, img_tensor)
+        if device == 'cuda':
+            torch.cuda.synchronize()
+        t_fwd += time.time() - _t
 
+        _t = time.time()
         pred = pred.float().cpu().numpy().transpose(0, 2, 3, 1) * 255.0
+        t_cpu += time.time() - _t
+        _t = time.time()
 
         for j, (p, (y1, y2, x1, x2)) in enumerate(zip(pred, batch_c)):
             idx = i + j
@@ -674,8 +688,10 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
             m = mouth_blend_mask(y2 - y1, x2 - x1)
             orig = full_frames[idx][y1:y2, x1:x2].astype(np.float32)
             full_frames[idx][y1:y2, x1:x2] = (p.astype(np.float32) * m + orig * (1.0 - m)).astype(np.uint8)
+        t_blend += time.time() - _t
 
     gpu_sec = time.time() - t_gpu
+    print(f"⚡ 推論の内訳: 準備 {t_gpu - t_start:.2f}秒 | モデル {t_fwd:.2f}秒 | GPU→CPU {t_cpu:.2f}秒 | 貼り付け {t_blend:.2f}秒 ({num_frames}コマ)")
 
     t_enc = time.time()
     final_mp4 = out_path
