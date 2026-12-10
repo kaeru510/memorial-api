@@ -49,3 +49,8 @@
    - サーバーが多すぎると出たら Remove Server で古いものを削除
 2. `⚡ 【Cloudflare トンネル起動完了】` が出たら、LipSync起動.bat を実行（またはブラウザを再読み込み）
 3. 使い終わったら Colab のセッションを終了して GPU を返却する
+
+## 2026-12-10 日本語の G をアプリに組み込む（順番1）
+- 結果と測り方: voice_data/work/ja_G_20261210/結果.md
+- コード（コミット df2dff8、まだ push していない）: 口パクは Live の声で作り、声の変換と同時に進めて最後に合わせる。G 用の速い変換（見本の準備は1回）、モデルごとの settings.json（直前の声・最初のかたまりの長さも）
+- G のモデル: voice_data/seedvc_live_G44（録音44個すべて）。push のあと voice_data/seedvc_live にすると使われる
