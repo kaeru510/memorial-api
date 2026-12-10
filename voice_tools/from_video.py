@@ -153,19 +153,22 @@ def split_long(s, e, maxlen=12.0):
     return out
 
 
-def face_candidates(video, outdir, n=3):
-    """0.5秒おきにコマを見て、顔が大きく・真ん中にあり・ぶれていないものを選ぶ（同じ場面からは1枚）"""
+def face_candidates(video, outdir, n=3, times=None):
+    """0.5秒おきにコマを見て、顔が大きく・真ん中にあり・ぶれていないものを選ぶ（同じ場面からは1枚）。
+    times（秒の並び）を渡すと、その時刻のコマだけを見る。本人を選んだときは、本人が話し始める少し前を渡す
+    （その人の顔が映っていて、口が閉じていることが多い。2人の動画で相手の顔が選ばれていた、2026-12-10）"""
     import cv2
     det = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     cap = cv2.VideoCapture(video)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
     step = max(1, int(round(fps * 0.5)))
+    want = None if times is None else {int(round(t * fps)) for t in times if t >= 0}
     cands, i = [], 0
     while True:
         ok = cap.grab()
         if not ok:
             break
-        if i % step == 0:
+        if (i % step == 0) if want is None else (i in want):
             ok, img = cap.retrieve()
             if ok:
                 g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -180,13 +183,18 @@ def face_candidates(video, outdir, n=3):
     cap.release()
     cands.sort(key=lambda c: -c[0])
     picked = []
+    gap = 3.0 if want is None else 0.5
     for c in cands:
-        if all(abs(c[1] - p[1]) > 3.0 for p in picked):
+        if all(abs(c[1] - p[1]) > gap for p in picked):
             picked.append(c)
         if len(picked) == n:
             break
     for k, (score, t, img) in enumerate(picked, 1):
-        cv2.imwrite(os.path.join(outdir, f"顔の候補_{k}.jpg"), img)
+        # cv2.imwrite は Windows で日本語の入ったパスに書けず、何も言わずに失敗するので、バイト列にしてから書く
+        ok, buf = cv2.imencode(".jpg", img)
+        if ok:
+            with open(os.path.join(outdir, f"顔の候補_{k}.jpg"), "wb") as fh:
+                fh.write(buf.tobytes())
     return [{"file": f"顔の候補_{k}.jpg", "time_sec": round(t, 1), "score": round(float(s), 4)} for k, (s, t, _) in enumerate(picked, 1)]
 
 
@@ -218,9 +226,12 @@ def main():
             if sum(len(b) for b in buf) > 10 * 44100:
                 break
         sf.write(os.path.join(args.outdir, f"見本_人{k}.wav"), np.concatenate(buf), 44100)
-    info = {"people": people, "faces": face_candidates(args.video, args.outdir)}
-    if args.pick is not None:
+    if args.pick is None:
+        info = {"people": people, "faces": face_candidates(args.video, args.outdir)}
+    else:
         mine = [(s, e) for kk, s, e in segs if kk == args.pick]
+        before = [s - d for s, _ in mine for d in (0.2, 0.4, 0.6)]  # 本人が話し始める少し前
+        info = {"people": people, "faces": face_candidates(args.video, args.outdir, times=before)}
         ds = os.path.join(args.outdir, "dataset"); os.makedirs(ds, exist_ok=True)
         n = 0
         for s, e in mine:
