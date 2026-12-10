@@ -156,6 +156,15 @@ def get_chat(person_id):
 VOICE_ENGINE = os.environ.get("VOICE_ENGINE", "live_vc").strip()
 VC_MODEL_PATH = os.environ.get("VC_MODEL_PATH", os.path.join(BASE_DIR, "voice_data", "seedvc_live", "model.pth"))
 VC_REF_PATH = os.environ.get("VC_REF_PATH", os.path.join(BASE_DIR, "voice_data", "seedvc_live", "ref.wav"))
+# 変換のしかた（モデルと同じフォルダの settings.json。なければ今までの小さいモデルの変換）。"id" が Colab のものと違えば送り直す
+VC_SETTINGS_PATH = os.path.join(os.path.dirname(VC_MODEL_PATH), "settings.json")
+
+
+def local_vc_id():
+    try:
+        return json.load(open(VC_SETTINGS_PATH, encoding="utf-8")).get("id") if os.path.exists(VC_SETTINGS_PATH) else None
+    except Exception:
+        return None
 # Live は声だけを返す（感情タグを付けられない）ので、形式のルールから感情タグを除く。感情は別に判定する
 # 「必ず短いリアクションから始める」は、文章→声の方式で最初の区間を短くして早く話し始めるためのもの。
 # Live は始まりの速さが変わらず、決まった言い出しは機械っぽいので入れない（2026-12-03 山田さん）
@@ -170,6 +179,19 @@ LIVE_INSTRUCTION = """
 """
 import live_voice
 live = live_voice.LiveVoice(gemini_client)
+try:  # 変換に付ける直前の声の長さはモデルの設定に合わせる（大きいモデルの G は 2秒。4秒だと変換が話す速さに遅れる）
+    if os.path.exists(VC_SETTINGS_PATH) and "LIVE_CTX" not in os.environ:
+        _ctx = json.load(open(VC_SETTINGS_PATH, encoding="utf-8")).get("ctx_sec")
+        if _ctx is not None:
+            live_voice.CTX_SEC = float(_ctx)
+    # 最初のかたまりの長さもモデルに合わせる。G は変換が 0.6〜0.9秒かかるので、最初を 1.8〜2.2秒にして
+    # 2つ目以降が間に合うだけの余裕を作る（1.5〜2.0 だと6問中3回すき間、2.0〜2.5 はすき間0だが最初の動画が約0.5秒遅い。2026-12-10）
+    if os.path.exists(VC_SETTINGS_PATH) and "LIVE_SEG" not in os.environ:
+        _first = json.load(open(VC_SETTINGS_PATH, encoding="utf-8")).get("first_seg")
+        if _first:
+            live_voice.FIRST_MIN, live_voice.FIRST_MAX = float(_first[0]), float(_first[1])
+except Exception as _e:
+    print(f"⚠️ 声変換の設定を読めませんでした: {_e}")
 
 def live_system_instruction(person_id):
     return brain.build_system_instruction(LIVE_INSTRUCTION, person_id)
@@ -634,7 +656,10 @@ def poll_colab_tts():
             if vc.get("detail") != last_vc:
                 print(f"🎙️ Colab 声変換 (Live → 学習した声): {'使用中' if colab_vc_ready else '未使用'} ({vc.get('detail', 'なし')})")
                 last_vc = vc.get("detail")
-            if url and not colab_vc_ready and "モデル待ち" in (vc.get("detail") or "") and uploaded_to != url:
+            waiting = not colab_vc_ready and "モデル待ち" in (vc.get("detail") or "")
+            # Colab が Drive から前の版のモデルを戻して使っているときも、手元のモデルと違えば送り直す
+            other = colab_vc_ready and vc.get("model_id") != local_vc_id()
+            if url and (waiting or other) and uploaded_to != url:
                 threading.Thread(target=upload_vc_model, args=(url,), daemon=True).start()
                 uploaded_to = url
         time.sleep(15)
@@ -647,8 +672,10 @@ def upload_vc_model(url):
     try:
         t = time.time()
         with open(VC_MODEL_PATH, "rb") as m, open(VC_REF_PATH, "rb") as r:
-            res = requests.post(f"{url}/api/vc/upload", files={"model": ("model.pth", m), "ref": ("ref.wav", r)},
-                                headers=TUNNEL_HEADERS, timeout=600)
+            files = {"model": ("model.pth", m), "ref": ("ref.wav", r)}
+            if os.path.exists(VC_SETTINGS_PATH):
+                files["settings"] = ("settings.json", open(VC_SETTINGS_PATH, "rb").read(), "application/json")
+            res = requests.post(f"{url}/api/vc/upload", files=files, headers=TUNNEL_HEADERS, timeout=600)
         res.raise_for_status()
         print(f"📤 学習した声のモデルを Colab に送りました（{time.time() - t:.0f}秒）")
     except Exception as e:

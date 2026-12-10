@@ -607,13 +607,14 @@ def count_video_frames(audio_path, exact=False):
         i += 1
     return i + 1
 
-def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/content/final_synced_output.mp4", emotion=None, ramp_in=0, exact=False):
+def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/content/final_synced_output.mp4", emotion=None, ramp_in=0, exact=False, mux_audio=True):
     """start_frame: ループ動画の何コマ目から合成を始めるか（区間をまたいで頭の動きを連続させる）
     emotion: 感情ループ（happy / calm / sad）を土台にする。未生成なら通常ループ
     ramp_in: 先頭の何コマで通常の顔から感情の顔へ徐々に移すか（返事の最初の区間で使い、表情の急変を防ぐ）
     exact: コマ数を声の長さちょうど（1コマ 1/fps 秒）にして、音を1つも切らない。
            ふつうの数え方だと最後の約0.13秒ぶんのコマが作られず、-shortest で声の最後が切れる。
-           文の途中で区切る声のかたまり（案A）では、つなぎ目ごとに声が欠けて聞こえるため（2026-12-04）"""
+           文の途中で区切る声のかたまり（案A）では、つなぎ目ごとに声が欠けて聞こえるため（2026-12-04）
+    mux_audio: False なら声なしの動画を作る（口パクは Live の声で作り、変換した声はあとで合わせるとき。vc_live.py）"""
     t_start = time.time()
 
     if gpu_face_tensor is None or len(cached_frames) == 0:
@@ -695,7 +696,7 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
 
     t_enc = time.time()
     final_mp4 = out_path
-    target_w, target_h = encode_frames_to_mp4(full_frames, final_mp4, audio_path, shortest=not exact)
+    target_w, target_h = encode_frames_to_mp4(full_frames, final_mp4, audio_path if mux_audio else None, shortest=not exact)
     enc_sec = time.time() - t_enc
 
     print(f"⚡ 推論: {gpu_sec:.2f}秒 | エンコード: {enc_sec:.2f}秒 ({target_w}x{target_h}) | 合計: {time.time() - t_start:.2f}秒")
@@ -873,7 +874,7 @@ def api_tts_status():
     # turn_support: 区間の並行依頼に対応 / emotions: 生成済みの感情ループ
     try:
         import vc_live
-        vc = {"ready": vc_live.state["ready"], "detail": vc_live.state["detail"]}
+        vc = {"ready": vc_live.state["ready"], "detail": vc_live.state["detail"], "model_id": vc_live.state.get("model_id")}
     except Exception:
         vc = {"ready": False, "detail": "なし"}
     return {**aivis_state, "turn_support": True, "emotions": sorted(emotion_cache), "vc": vc}

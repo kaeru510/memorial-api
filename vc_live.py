@@ -8,8 +8,11 @@ vc_service.py を別プロセス（127.0.0.1:7870）で動かし、ここから�
 ローカルの main.py が /api/vc/upload で送る（Drive が使えれば次回のために保存し、起動時に戻す）。
 
   GET  /api/vc/status
-  POST /api/vc/upload               model=学習したモデル(.pth), ref=見本の声(wav)
+  POST /api/vc/upload               model=学習したモデル(.pth), ref=見本の声(wav), settings=変換のしかた(json, なくてもよい)
   POST /api/generate_from_audio_vc  audio=Live の声のかたまり(wav) → 変換 → 口パク動画(mp4)
+
+口パクは変換前の Live の声で作り、声の変換と同時に進めて、最後に変換した声と合わせる（2026-12-10 山田さんの案）。
+口の形は話している内容で決まり、声の主には関係ないため。遅れは 変換＋口パク の和 から 長いほうだけ になる。
 """
 import json
 import os
@@ -27,13 +30,15 @@ SVC_PY = f"{SVC_VENV}/bin/python"
 VC_DIR = "/content/vc"
 MODEL = f"{VC_DIR}/model.pth"
 REF = f"{VC_DIR}/ref.wav"
+SETTINGS = f"{VC_DIR}/settings.json"
+FILES = [("model.pth", MODEL), ("ref.wav", REF), ("settings.json", SETTINGS)]
 DRIVE_VC = "/content/drive/MyDrive/lipsync_avatar/voice/seedvc_live"
 PORT = 7870
 URL = f"http://127.0.0.1:{PORT}"
 LOG = "/content/vc_service.log"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-state = {"ready": False, "detail": "未起動", "env_ready": False, "model": None}
+state = {"ready": False, "detail": "未起動", "env_ready": False, "model": None, "model_id": None}
 _lock = threading.Lock()
 _proc = None
 
@@ -80,8 +85,12 @@ def _start_service():
             _proc.terminate()
             _proc.wait(timeout=10)
         state["ready"] = False
+        try:
+            state["model_id"] = json.load(open(SETTINGS, encoding="utf-8")).get("id") if os.path.exists(SETTINGS) else None
+        except Exception:
+            state["model_id"] = None
         _step("変換サービスを起動中（モデル読み込み）...")
-        _proc = subprocess.Popen([SVC_PY, os.path.join(HERE, "vc_service.py"), SVC_DIR, MODEL, REF, str(PORT)],
+        _proc = subprocess.Popen([SVC_PY, os.path.join(HERE, "vc_service.py"), SVC_DIR, MODEL, REF, str(PORT), SETTINGS],
                                  stdout=open(LOG, "w"), stderr=subprocess.STDOUT)
         for _ in range(180):
             if _proc.poll() is not None:
@@ -102,9 +111,10 @@ def _start_service():
 def setup_worker():
     try:
         os.makedirs(VC_DIR, exist_ok=True)
-        for name in ["model.pth", "ref.wav"]:  # Drive に前回のものがあれば戻す
-            if not os.path.exists(f"{VC_DIR}/{name}") and os.path.exists(f"{DRIVE_VC}/{name}"):
-                shutil.copy(f"{DRIVE_VC}/{name}", f"{VC_DIR}/{name}")
+        if not os.path.exists(MODEL) and os.path.exists(f"{DRIVE_VC}/model.pth"):  # Drive に前回のものがあれば戻す（3つ一組で）
+            for name, dest in FILES:
+                if os.path.exists(f"{DRIVE_VC}/{name}"):
+                    shutil.copy(f"{DRIVE_VC}/{name}", dest)
         _setup_env()
         _start_service()
     except Exception as e:
@@ -120,7 +130,7 @@ def convert_wav(wav_bytes, ctx_sec=0.0):
     return r.content, float(r.headers.get("X-VC-Sec", "0"))
 
 
-def join_smoothly(wav_bytes, la_sec, st):
+def join_smoothly(wav_bytes, la_sec, st, n_frames=None):
     """変換した「かたまり＋はみ出し」から、かたまりの部分を取り出す。頭は前のかたまりのはみ出し（同じ声の部分を
     前の変換で作ったもの）と重ねてなめらかにつなぎ、自分のはみ出しは次のかたまりのために取っておく"""
     import io
@@ -134,8 +144,9 @@ def join_smoothly(wav_bytes, la_sec, st):
     body, tail = (y[:len(y) - la], y[len(y) - la:]) if la > 0 else (y, y[:0])
     # 長さを動画のコマ（1/25秒）のちょうど倍数にそろえる。かたまりは Live 側で 40ms の倍数に区切ってあり、
     # 差はサンプリング周波数の変換による数サンプルだけ。これで動画と声の長さが一致し、つなぎ目で声が欠けない
+    # n_frames: 口パク動画のコマ数（変換前の Live の声で作るので、声もそのコマ数ちょうどにそろえる）
     frame = sr / 25.0
-    n = max(1, int(round(len(body) / frame))) * int(round(frame))
+    n = int(round((n_frames or max(1, int(round(len(body) / frame)))) * frame))
     body = np.pad(body, (0, max(0, n - len(body))))[:n]
     prev = st.get("vc_tail") if st is not None else None
     if prev is not None and len(prev) and len(body):
@@ -154,6 +165,13 @@ def join_smoothly(wav_bytes, la_sec, st):
     return out.getvalue()
 
 
+def mux(video_mp4, wav_path, out_mp4):
+    """口パク動画（声なし）に変換した声を合わせる（映像は作り直さずそのまま）"""
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", video_mp4, "-i", wav_path, "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "48k", "-ac", "1", out_mp4], check=True, timeout=20)
+    return out_mp4
+
+
 def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_video_frames):
     from fastapi import File, Form, HTTPException, UploadFile
     from fastapi.responses import FileResponse
@@ -164,17 +182,25 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
         return state
 
     @api_app.post("/api/vc/upload")
-    def api_vc_upload(model: UploadFile = File(...), ref: UploadFile = File(...)):
+    def api_vc_upload(model: UploadFile = File(...), ref: UploadFile = File(...), settings: UploadFile = File(None)):
         os.makedirs(VC_DIR, exist_ok=True)
         for up, dest in [(model, MODEL), (ref, REF)]:
             with open(dest + ".tmp", "wb") as f:
                 shutil.copyfileobj(up.file, f)
             os.replace(dest + ".tmp", dest)
+        if settings is not None:
+            with open(SETTINGS, "wb") as f:
+                shutil.copyfileobj(settings.file, f)
+        elif os.path.exists(SETTINGS):
+            os.remove(SETTINGS)  # 設定なし＝今までの小さいモデル
         if os.path.exists("/content/drive/MyDrive"):
             try:
                 os.makedirs(DRIVE_VC, exist_ok=True)
-                shutil.copy(MODEL, f"{DRIVE_VC}/model.pth")
-                shutil.copy(REF, f"{DRIVE_VC}/ref.wav")
+                for name, src in FILES:
+                    if os.path.exists(src):
+                        shutil.copy(src, f"{DRIVE_VC}/{name}")
+                    elif os.path.exists(f"{DRIVE_VC}/{name}"):
+                        os.remove(f"{DRIVE_VC}/{name}")
             except Exception as e:
                 print(f"⚠️ [声変換] Drive への保存をスキップ: {e}", flush=True)
         threading.Thread(target=_start_service, daemon=True).start()
@@ -191,62 +217,102 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
         ctx_sec: float = Form(0.0),
         la_sec: float = Form(0.0),
     ):
-        """Live の声のかたまり → 学習した声に変換 → 口パク動画。turn_id があれば区間順にコマ位置を連結"""
+        """Live の声のかたまり → 学習した声に変換 → 口パク動画。turn_id があれば区間順にコマ位置を連結。
+        口パクは変換前の Live の声（かたまりの部分）で作り、その間に声を変換して、最後に合わせる"""
         if not state["ready"]:
             raise HTTPException(status_code=503, detail=f"声変換は未準備: {state['detail']}")
+        import io
         import wave
+        from concurrent.futures import ThreadPoolExecutor
         t0 = time.time()
         src = audio.file.read()
-        temp_wav = f"/content/vcreq_{turn_id or 'x'}_{seg_index}_{int(time.time() * 1000)}.wav"
-
-        def convert_to_file(st=None):
-            wav, sec = convert_wav(src, ctx_sec)
-            wav = join_smoothly(wav, la_sec, st)
-            with open(temp_wav, "wb") as f:
-                f.write(wav)
-            with wave.open(temp_wav) as w:
-                return w.getnframes() / w.getframerate(), sec
-
+        base = f"/content/vcreq_{turn_id or 'x'}_{seg_index}_{int(time.time() * 1000)}"
+        live_wav, vc_wav, video_mp4, out_mp4 = base + "_live.wav", base + "_vc.wav", base + "_v.mp4", base + ".mp4"
         tm = {"read": time.time() - t0}  # 時間の内訳（最初の動画までの時間を調べるため。X-Timing で返す）
-        if turn_id:
-            st = get_turn_state(turn_id, start_frame)
+
+        # 口パク用: Live の声からかたまりの部分だけ（前の文脈・後ろのはみ出しを除く）。かたまりは 40ms（1コマ）の倍数
+        with wave.open(io.BytesIO(src)) as w:
+            sr_in = w.getframerate()
+            pcm = w.readframes(w.getnframes())
+        c0 = int(round(ctx_sec * sr_in)) * 2
+        c1 = len(pcm) - int(round(la_sec * sr_in)) * 2
+        with wave.open(live_wav, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr_in)
+            w.writeframes(pcm[c0:c1])
+        n_frames = count_video_frames(live_wav, exact=True)
+        duration = n_frames / 25.0
+
+        st = get_turn_state(turn_id, start_frame) if turn_id else None
+        if st is not None:  # 開始コマは Live の声の長さで決まるので、変換を待たずに次の区間へ渡す
             with st["cond"]:
                 st["cond"].wait_for(lambda: st["next_index"] >= seg_index, timeout=15)
-                tm["order_wait"] = time.time() - t0 - tm["read"]
-                try:
-                    duration, vc_sec = convert_to_file(st)
-                    my_start = st["next_frame"]
-                    st["next_frame"] = my_start + count_video_frames(temp_wav, exact=True)
-                finally:
-                    st["next_index"] = max(st["next_index"], seg_index + 1)
-                    st["cond"].notify_all()
+                my_start = st["next_frame"]
+                st["next_frame"] = my_start + n_frames
+                st["next_index"] = max(st["next_index"], seg_index + 1)
+                st["cond"].notify_all()
         else:
-            duration, vc_sec = convert_to_file()
             my_start = start_frame
+        tm["order_wait"] = time.time() - t0 - tm["read"]
 
-        out_mp4 = temp_wav.replace(".wav", ".mp4")
-        tm["vc"] = vc_sec
-        tm["vc_step"] = time.time() - t0 - tm["read"] - tm.get("order_wait", 0.0)
+        def convert_job():
+            t = time.time()
+            wav, sec = convert_wav(src, ctx_sec)
+            tm["vc"] = sec
+            if st is not None:  # つなぎ目の重ね合わせは前のかたまりのはみ出しを使うので、区間順に
+                with st["cond"]:
+                    st["cond"].wait_for(lambda: st.get("vc_index", 0) >= seg_index, timeout=15)
+                    try:
+                        wav = join_smoothly(wav, la_sec, st, n_frames)
+                    finally:
+                        st["vc_index"] = max(st.get("vc_index", 0), seg_index + 1)
+                        st["cond"].notify_all()
+            else:
+                wav = join_smoothly(wav, la_sec, None, n_frames)
+            with open(vc_wav, "wb") as f:
+                f.write(wav)
+            tm["vc_step"] = time.time() - t
+            return sec
+
+        pool = ThreadPoolExecutor(max_workers=1)
+        vc_future = pool.submit(convert_job)
         try:
             t_lock = time.time()
             with gpu_lock:
                 tm["gpu_wait"] = time.time() - t_lock
                 t_lip = time.time()
-                mp4_path = fast_process_pipeline(None, temp_wav, my_start, out_mp4, emotion or None, ramp_in, exact=True)
+                fast_process_pipeline(None, live_wav, my_start, video_mp4, emotion or None, ramp_in, exact=True,
+                                      mux_audio=False)
                 tm["lipsync"] = time.time() - t_lip
+            t_w = time.time()
+            vc_sec = vc_future.result(timeout=30)
+            tm["vc_wait"] = time.time() - t_w  # 口パクが終わってから変換を待った時間（0 なら変換のほうが早い）
+            t_m = time.time()
+            mp4_path = mux(video_mp4, vc_wav, out_mp4)
+            tm["mux"] = time.time() - t_m
             tm["total"] = time.time() - t0
             tm["mp4_bytes"] = os.path.getsize(mp4_path)
-            print(f"⚡ [声変換→動画 完了] 変換 {vc_sec:.2f}秒 | 合計 {time.time() - t0:.2f}秒 ({duration:.1f}秒の声)", flush=True)
+            print(f"⚡ [声変換→動画 完了] 変換 {vc_sec:.2f}秒 | 口パク {tm['lipsync']:.2f}秒（同時） | "
+                  f"合計 {tm['total']:.2f}秒 ({duration:.2f}秒の声)", flush=True)
             return FileResponse(
                 mp4_path, media_type="video/mp4", filename="final_output.mp4",
                 headers={"X-Audio-Duration": f"{duration:.3f}", "X-VC-Sec": f"{vc_sec:.3f}",
                          "X-Timing": json.dumps({k: round(v, 3) for k, v in tm.items()})},
                 background=BackgroundTask(lambda: os.path.exists(mp4_path) and os.remove(mp4_path)))
+        except Exception:
+            if st is not None:  # 失敗しても次の区間のつなぎ目の待ちを止めない
+                with st["cond"]:
+                    st["vc_index"] = max(st.get("vc_index", 0), seg_index + 1)
+                    st["cond"].notify_all()
+            raise
         finally:
-            if os.path.exists(temp_wav):
-                try:
-                    os.remove(temp_wav)
-                except Exception:
-                    pass
+            pool.shutdown(wait=False)
+            for p in (live_wav, vc_wav, video_mp4):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
 
     threading.Thread(target=setup_worker, daemon=True).start()
