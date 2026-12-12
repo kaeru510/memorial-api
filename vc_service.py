@@ -9,6 +9,8 @@ Gemini 4 Live の声のかたまり（1〜3秒）を一度に変換して返す�
   {"mode": "fast", "config": "...yml", "steps": 6, "cfg": 0.7, "prompt_sec": 15}
                  : 見本の声の準備（読み取り・話し手の特徴）を起動時に1回だけ行い、かたまりごとには元の声の読み取りと計算だけ。
                    大きいモデル（whisper_small_wavenet）の G 用（2026-12-10。inference.py は毎回見本を準備し直して遅かった）
+  {"mode": "v2", "steps": 25, "cfg": 0.0, "prompt_sec": 15}
+                 : Seed-VC V2 の声の質だけ（2d、2026-12-12）。モデル = 学習した CFM（V2_CFM.pth）。出力は 22050Hz
 
 python vc_service.py <seed-vc のフォルダ> <学習したモデル .pth> <見本 wav> [port] [settings.json]
   POST /convert  本体 = wav のバイト列 → 変換した wav（モデルのサンプリング周波数, 16bit）。ヘッダ X-VC-Sec に変換時間
@@ -75,6 +77,37 @@ if S["mode"] == "fast":
                                          inference_cfg_rate=CFG)
                 vc = vc[:, :, _mel2.size(-1):]
             return vocoder_fn(vc.float()).squeeze().float().cpu().numpy()
+elif S["mode"] == "v2":
+    # Seed-VC V2 の声の質だけ（話し方の部分 AR は使わない）。CKPT = 学習した CFM。2d の形（2026-12-12）
+    from hydra.utils import instantiate
+    from omegaconf import DictConfig
+    import yaml
+    vcw = instantiate(DictConfig(yaml.safe_load(open("configs/v2/vc_wrapper.yaml", "r"))))
+    vcw.load_checkpoints(cfm_checkpoint_path=CKPT)  # AR は使わないが、読み込みの都合で元の重みを読む
+    vcw.to(dev).eval()
+    SR = vcw.sr
+    with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.float16):  # 見本の声の準備（1回だけ）
+        _ref = torch.tensor(librosa.load(REF_WAV, sr=SR)[0][: int(SR * min(PROMPT_SEC, 25))]).float().to(dev)[None]
+        _r16 = torchaudio.functional.resample(_ref, SR, 16000)
+        _mel2 = vcw.mel_fn(_ref)
+        _style2 = vcw.compute_style(_r16)
+        _prompt = vcw.cfm_length_regulator(vcw._process_content_features(_r16, is_narrow=False),
+                                           ylens=torch.LongTensor([_mel2.size(2)]).to(dev))[0]
+
+    @torch.no_grad()
+    def convert(x):
+        s = torch.from_numpy(x).float().to(dev)[None]
+        with lock:
+            with torch.autocast(device_type="cuda", dtype=torch.float16):
+                idx = vcw._process_content_features(torchaudio.functional.resample(s, SR, 16000), is_narrow=False)
+                mel_len = vcw.mel_fn(s).size(2)
+                cond = vcw.cfm_length_regulator(idx, ylens=torch.LongTensor([mel_len]).to(dev))[0]
+            cat = torch.cat([_prompt, cond], dim=1)
+            with torch.autocast(device_type="cuda", dtype=torch.float32):  # V2 は CFM を float32 で動かす作り
+                vc = vcw.cfm.inference(cat, torch.LongTensor([cat.size(1)]).to(dev), _mel2, _style2, STEPS,
+                                       inference_cfg_rate=[CFG, CFG])
+            vc = vc[:, :, _mel2.size(-1):cat.size(1)]
+            return vcw.vocoder(vc.float()).squeeze().float().cpu().numpy()
 else:
     spec = importlib.util.spec_from_file_location("rtgui", os.path.join(SVC_DIR, "real-time-gui.py"))
     rt = importlib.util.module_from_spec(spec)
