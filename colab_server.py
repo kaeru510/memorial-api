@@ -1160,35 +1160,51 @@ def cloudflare_tunnel_worker(ntfy_topic=None):
             print(f"⚠️ cloudflared インストールスキップ: {e}")
             return
 
-    try:
-        proc = subprocess.Popen(
-            [cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:7860"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True
-        )
-        cf_url = None
-        # 出力は最後まで読み続ける（読まずに放置すると出力がたまり cloudflared が止まる）
-        for line in proc.stdout:
-            if cf_url is None and "trycloudflare.com" in line:
-                m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-                if m:
-                    cf_url = m.group(0)
-                    print("\n" + "=" * 60)
-                    print(f"⚡ 【Cloudflare トンネル起動完了】: {cf_url}")
-                    if ntfy_topic:
-                        ok = publish_url_to_ntfy(cf_url, ntfy_topic)
-                        print("（URL をパソコン側へ自動で受け渡しました）" if ok else "⚠️ URL の受け渡しに失敗しました")
+    # クイックトンネルは作りすぎると 429 で断られ、URL を出さずに終わる。また途中で切れることもある。
+    # そのときは少しあけて張り直し、新しい URL を ntfy で渡し直す（2026-12-12）
+    tries = 0
+    while True:
+        tries += 1
+        cf_url, tail = None, []
+        try:
+            proc = subprocess.Popen(
+                [cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:7860"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True
+            )
+            # 出力は最後まで読み続ける（読まずに放置すると出力がたまり cloudflared が止まる）
+            for line in proc.stdout:
+                tail = (tail + [line.rstrip()])[-5:]
+                if cf_url is None and "trycloudflare.com" in line:
+                    m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+                    if m:
+                        cf_url = m.group(0)
+                        tries = 0
+                        print("\n" + "=" * 60)
+                        print(f"⚡ 【Cloudflare トンネル起動完了】: {cf_url}")
+                        if ntfy_topic:
+                            ok = publish_url_to_ntfy(cf_url, ntfy_topic)
+                            print("（URL をパソコン側へ自動で受け渡しました）" if ok else "⚠️ URL の受け渡しに失敗しました")
 
-                        def republish():
-                            # ntfy のメッセージは最大12時間保存されるため、長時間起動に備えて定期的に投稿し直す
-                            while proc.poll() is None:
-                                time.sleep(3 * 3600)
-                                publish_url_to_ntfy(cf_url, ntfy_topic)
-                        threading.Thread(target=republish, daemon=True).start()
-                    print("=" * 60 + "\n", flush=True)
-    except Exception as e:
-        print(f"⚠️ Cloudflare 起動スキップ: {e}")
+                            def republish(p=proc, u=cf_url):
+                                # ntfy のメッセージは最大12時間保存されるため、長時間起動に備えて定期的に投稿し直す
+                                while p.poll() is None:
+                                    time.sleep(3 * 3600)
+                                    if p.poll() is None:
+                                        publish_url_to_ntfy(u, ntfy_topic)
+                            threading.Thread(target=republish, daemon=True).start()
+                        print("=" * 60 + "\n", flush=True)
+            proc.wait()
+        except Exception as e:
+            print(f"⚠️ Cloudflare 起動エラー: {e}")
+        wait = 60 if cf_url is None else 10
+        print(f"⚠️ Cloudflare トンネルが{'作れませんでした' if cf_url is None else '切れました'}（{tries}回目）。"
+              f"{wait}秒あけて張り直します。最後の出力: {' / '.join(tail)[-300:]}", flush=True)
+        if tries >= 30:
+            print("⚠️ Cloudflare トンネルを30回続けて作れませんでした。あきらめます", flush=True)
+            return
+        time.sleep(wait)
 
 def ngrok_tunnel_worker(authtoken, domain):
     """ngrok の固定ドメインでトンネルを張る（起動のたびにURLが変わらない）"""
