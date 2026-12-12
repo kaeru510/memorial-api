@@ -581,6 +581,15 @@ def make_idle_video(out_path="/content/idle_for_browser.mp4", emotion=None):
     return out_path
 
 _mouth_mask_cache = {}
+# 口の絵（Wav2Lip は 96px）を顔の大きさに引き伸ばすとぼやける。引き伸ばしを LANCZOS にし、輪郭を少し強める量（0 で今まで通り）
+MOUTH_SHARPEN = float(os.environ.get("MOUTH_SHARPEN", "0"))
+
+def upscale_mouth(p, w, h):
+    if MOUTH_SHARPEN <= 0:
+        return cv2.resize(p, (w, h))
+    p = cv2.resize(p, (w, h), interpolation=cv2.INTER_LANCZOS4)
+    blur = cv2.GaussianBlur(p, (0, 0), sigmaX=max(w / 96.0 * 0.8, 1.0))
+    return cv2.addWeighted(p, 1.0 + MOUTH_SHARPEN, blur, -MOUTH_SHARPEN, 0)
 
 def mouth_blend_mask(h, w):
     """顔ボックス内で口まわりだけを 1、目元より上を 0 とし、境目と左右・下端をぼかしたマスク (h, w, 1)"""
@@ -684,7 +693,7 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
 
         for j, (p, (y1, y2, x1, x2)) in enumerate(zip(pred, batch_c)):
             idx = i + j
-            p = cv2.resize(p.astype(np.uint8), (x2 - x1, y2 - y1))
+            p = upscale_mouth(p.astype(np.uint8), x2 - x1, y2 - y1)
             # 顔全体を貼ると 96px 由来のボケで目元まで変わるため、口まわり（下半分）だけをなじませて合成
             m = mouth_blend_mask(y2 - y1, x2 - x1)
             orig = full_frames[idx][y1:y2, x1:x2].astype(np.float32)
@@ -1103,6 +1112,13 @@ def api_expression_preview(image: UploadFile = File(...), preset: str = Form("{}
     finally:
         if os.path.exists(temp_img):
             os.remove(temp_img)
+
+@api_app.post("/api/mouth_sharpen")
+def api_mouth_sharpen(value: float):
+    """口元の輪郭を強める量を、起動し直さずに変える（試し撮りで比べるため）"""
+    global MOUTH_SHARPEN
+    MOUTH_SHARPEN = max(0.0, float(value))
+    return {"mouth_sharpen": MOUTH_SHARPEN}
 
 @api_app.get("/api/setup_avatar_status")
 def api_setup_avatar_status():
