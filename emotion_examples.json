@@ -1,0 +1,622 @@
+[
+{
+"text": "富士山の高さは何メートル？",
+"emotion": "normal"
+},
+{
+"text": "おじいちゃんの名前を教えて。",
+"emotion": "normal"
+},
+{
+"text": "おじいちゃんの好きな食べ物は？",
+"emotion": "normal"
+},
+{
+"text": "今日は学校でテストがあって疲れたよ。",
+"emotion": "calm"
+},
+{
+"text": "1週間は何日あるの？",
+"emotion": "normal"
+},
+{
+"text": "日本の首都はどこ？",
+"emotion": "normal"
+},
+{
+"text": "明日の休み、何して遊ぼうかな。",
+"emotion": "happy"
+},
+{
+"text": "テストで100点取ったよ！",
+"emotion": "happy"
+},
+{
+"text": "おじいちゃん、ありがとう",
+"emotion": "happy"
+},
+{
+"text": "おはよう、おじいちゃん",
+"emotion": "happy"
+},
+{
+"text": "飼ってた犬が死んじゃったんだ",
+"emotion": "sad"
+},
+{
+"text": "おばあちゃんに会いたいな",
+"emotion": "sad"
+},
+{
+"text": "部活の試合で負けちゃった",
+"emotion": "sad"
+},
+{
+"text": "最近ちょっと寂しいんだ",
+"emotion": "sad"
+},
+{
+"text": "明日発表があって緊張する",
+"emotion": "calm"
+},
+{
+"text": "仕事が忙しくて寝られない",
+"emotion": "calm"
+},
+{
+"text": "受験が不安だよ",
+"emotion": "calm"
+},
+{
+"text": "友達とけんかしちゃった",
+"emotion": "sad"
+},
+{
+"text": "今日は何してたの？",
+"emotion": "normal"
+},
+{
+"text": "若いころは何の仕事をしてたの？",
+"emotion": "normal"
+},
+{
+"text": "誕生日おめでとう！",
+"emotion": "happy"
+},
+{
+"text": "来週家族で旅行に行くんだ",
+"emotion": "happy"
+},
+{
+"text": "最近なんだか元気が出ない",
+"emotion": "calm"
+},
+{
+"text": "おじいちゃんはどこで生まれたの？",
+"emotion": "normal"
+},
+{
+"text": "大学に合格したよ",
+"emotion": "happy"
+},
+{
+"text": "また遊びに来るね",
+"emotion": "happy"
+},
+{
+"text": "風邪をひいちゃった",
+"emotion": "calm"
+},
+{
+"text": "学校が楽しくない",
+"emotion": "calm"
+},
+{
+"text": "今日の天気はどう？",
+"emotion": "normal"
+},
+{
+"text": "うなぎってどうやって作るの？",
+"emotion": "normal"
+},
+{
+"text": "会社で怒られちゃった",
+"emotion": "calm"
+},
+{
+"text": "赤ちゃんが生まれたよ",
+"emotion": "happy"
+},
+{
+"text": "昔の浜松ってどんな感じだった？",
+"emotion": "normal"
+},
+{
+"text": "頑張ってるけどうまくいかない",
+"emotion": "calm"
+},
+{
+"text": "ただいま！",
+"emotion": "happy"
+},
+{
+"text": "おやすみなさい",
+"emotion": "calm"
+},
+{
+"text": "ペットの猫がいなくなっちゃった",
+"emotion": "sad"
+},
+{
+"text": "料理を作ってみたよ",
+"emotion": "normal"
+},
+{
+"text": "おばあちゃんとの思い出を聞かせて",
+"emotion": "normal"
+},
+{
+"text": "言いたいことがあるんだ",
+"emotion": "normal"
+},
+{
+"text": "就職が決まったよ",
+"emotion": "happy"
+},
+{
+"text": "最近眠れないんだ",
+"emotion": "calm"
+},
+{
+"text": "足を怪我しちゃった",
+"emotion": "sad"
+},
+{
+"text": "大工の仕事って大変だった？",
+"emotion": "normal"
+},
+{
+"text": "お母さんが入院したの",
+"emotion": "sad"
+},
+{
+"text": "今日ね、すごくいいことがあったんだ",
+"emotion": "happy"
+},
+{
+"text": "部活でレギュラーに選ばれたよ",
+"emotion": "happy"
+},
+{
+"text": "新しい自転車を買ってもらった",
+"emotion": "happy"
+},
+{
+"text": "友達の家でゲームして盛り上がった",
+"emotion": "happy"
+},
+{
+"text": "初めて自分でご飯を作ったら家族が喜んでくれた",
+"emotion": "happy"
+},
+{
+"text": "ピアノの発表会、うまく弾けたよ",
+"emotion": "happy"
+},
+{
+"text": "彼女ができたんだ",
+"emotion": "happy"
+},
+{
+"text": "ボーナスが出たよ",
+"emotion": "happy"
+},
+{
+"text": "お花見に行ってきたよ、桜がきれいだった",
+"emotion": "happy"
+},
+{
+"text": "孫が歩けるようになったよ",
+"emotion": "happy"
+},
+{
+"text": "今日はおじいちゃんに会えてうれしいな",
+"emotion": "happy"
+},
+{
+"text": "テストの点が上がったんだ",
+"emotion": "happy"
+},
+{
+"text": "絵のコンクールで賞をもらった",
+"emotion": "happy"
+},
+{
+"text": "週末キャンプに行くんだ",
+"emotion": "happy"
+},
+{
+"text": "初給料でごちそうするね",
+"emotion": "happy"
+},
+{
+"text": "こんにちは、元気にしてた？",
+"emotion": "happy"
+},
+{
+"text": "ひさびさに家族みんなでご飯を食べたよ",
+"emotion": "happy"
+},
+{
+"text": "好きな人に告白したらOKだった",
+"emotion": "happy"
+},
+{
+"text": "逆上がりができるようになったよ",
+"emotion": "happy"
+},
+{
+"text": "犬を飼い始めたんだ、すごくかわいいよ",
+"emotion": "happy"
+},
+{
+"text": "最近ずっと寝不足なんだ",
+"emotion": "calm"
+},
+{
+"text": "仕事で失敗しないか心配で",
+"emotion": "calm"
+},
+{
+"text": "人間関係がうまくいかなくて",
+"emotion": "calm"
+},
+{
+"text": "今日は朝から晩まで働きっぱなしだった",
+"emotion": "calm"
+},
+{
+"text": "勉強に集中できない",
+"emotion": "calm"
+},
+{
+"text": "部活の練習がきつくて",
+"emotion": "calm"
+},
+{
+"text": "受験まであと少し、焦ってる",
+"emotion": "calm"
+},
+{
+"text": "上司に叱られて落ち込みそう",
+"emotion": "calm"
+},
+{
+"text": "肩がこってつらいんだ",
+"emotion": "calm"
+},
+{
+"text": "なんだか今日はだるいな",
+"emotion": "calm"
+},
+{
+"text": "明日の面接、うまく話せるかな",
+"emotion": "calm"
+},
+{
+"text": "もうくたくただよ",
+"emotion": "calm"
+},
+{
+"text": "やることが多すぎて手が回らない",
+"emotion": "calm"
+},
+{
+"text": "最近ため息ばかりついてる",
+"emotion": "calm"
+},
+{
+"text": "子育てで毎日へとへと",
+"emotion": "calm"
+},
+{
+"text": "また寝坊しちゃった",
+"emotion": "calm"
+},
+{
+"text": "友達に言いすぎちゃったかも",
+"emotion": "calm"
+},
+{
+"text": "迷ってることがあって相談したい",
+"emotion": "calm"
+},
+{
+"text": "腰が痛くて歩くのがしんどい",
+"emotion": "calm"
+},
+{
+"text": "何をやってもうまくいかない気がする",
+"emotion": "calm"
+},
+{
+"text": "大切にしていたものが壊れちゃった",
+"emotion": "sad"
+},
+{
+"text": "飼っていた金魚が死んでしまった",
+"emotion": "sad"
+},
+{
+"text": "親友が遠くに引っ越しちゃった",
+"emotion": "sad"
+},
+{
+"text": "おじいちゃんがいなくて寂しかったよ",
+"emotion": "sad"
+},
+{
+"text": "昨日ひとりで泣いちゃった",
+"emotion": "sad"
+},
+{
+"text": "いじめられてるんだ",
+"emotion": "sad"
+},
+{
+"text": "誰とも話せなくて孤独だ",
+"emotion": "sad"
+},
+{
+"text": "大会で予選落ちした",
+"emotion": "sad"
+},
+{
+"text": "第一志望に落ちた",
+"emotion": "sad"
+},
+{
+"text": "ずっと仲良かった友達と絶交した",
+"emotion": "sad"
+},
+{
+"text": "お世話になった先生が亡くなった",
+"emotion": "sad"
+},
+{
+"text": "家族とうまくいってないんだ",
+"emotion": "sad"
+},
+{
+"text": "恋人と別れちゃった",
+"emotion": "sad"
+},
+{
+"text": "何もかも嫌になっちゃった",
+"emotion": "sad"
+},
+{
+"text": "ペットの具合が悪くて心配で泣きそう",
+"emotion": "sad"
+},
+{
+"text": "会社をクビになった",
+"emotion": "sad"
+},
+{
+"text": "努力したのに報われなかった",
+"emotion": "sad"
+},
+{
+"text": "仲間外れにされた",
+"emotion": "sad"
+},
+{
+"text": "ひいおばあちゃんのお葬式だった",
+"emotion": "sad"
+},
+{
+"text": "思い出の家が取り壊されるんだ",
+"emotion": "sad"
+},
+{
+"text": "おじいちゃんの子どものころの遊びは？",
+"emotion": "normal"
+},
+{
+"text": "昔の大工道具ってどんなもの？",
+"emotion": "normal"
+},
+{
+"text": "今日の晩ご飯は何がいいと思う？",
+"emotion": "normal"
+},
+{
+"text": "浜名湖ってどのくらい大きいの？",
+"emotion": "normal"
+},
+{
+"text": "おじいちゃんの好きな歌は？",
+"emotion": "normal"
+},
+{
+"text": "昔はテレビあった？",
+"emotion": "normal"
+},
+{
+"text": "お正月はどう過ごしてたの？",
+"emotion": "normal"
+},
+{
+"text": "家を建てるのに何日かかるの？",
+"emotion": "normal"
+},
+{
+"text": "今日は月曜日だね",
+"emotion": "normal"
+},
+{
+"text": "明日は雨らしいよ",
+"emotion": "normal"
+},
+{
+"text": "さっき駅に行ってきた",
+"emotion": "normal"
+},
+{
+"text": "今からお風呂に入るね",
+"emotion": "normal"
+},
+{
+"text": "おじいちゃんの得意料理は？",
+"emotion": "normal"
+},
+{
+"text": "うなぎのおいしい食べ方を教えて",
+"emotion": "normal"
+},
+{
+"text": "昔の浜松の駅はどんなだった？",
+"emotion": "normal"
+},
+{
+"text": "何歳で大工になったの？",
+"emotion": "normal"
+},
+{
+"text": "おばあちゃんとはどこで出会ったの？",
+"emotion": "normal"
+},
+{
+"text": "好きなスポーツは何？",
+"emotion": "normal"
+},
+{
+"text": "今日は学校で歴史を習ったよ",
+"emotion": "normal"
+},
+{
+"text": "3かける7はいくつ？",
+"emotion": "normal"
+},
+{
+"text": "受験が心配なの",
+"emotion": "calm"
+},
+{
+"text": "今日はいい天気だね",
+"emotion": "happy"
+},
+{
+"text": "宿題が終わらないよ",
+"emotion": "calm"
+},
+{
+"text": "夏休みに海に行ったよ",
+"emotion": "happy"
+},
+{
+"text": "おじいちゃんの若いころの話して",
+"emotion": "normal"
+},
+{
+"text": "学校で友達ができたよ",
+"emotion": "happy"
+},
+{
+"text": "お父さんが病気になっちゃった",
+"emotion": "sad"
+},
+{
+"text": "今何時？",
+"emotion": "normal"
+},
+{
+"text": "サッカーの試合で勝ったよ",
+"emotion": "happy"
+},
+{
+"text": "引っ越しで友達と離れるのがいや",
+"emotion": "sad"
+},
+{
+"text": "バイトきつい",
+"emotion": "calm"
+},
+{
+"text": "好きな季節はいつ？",
+"emotion": "normal"
+},
+{
+"text": "お年玉もらったよ",
+"emotion": "happy"
+},
+{
+"text": "宝物をなくしちゃった",
+"emotion": "sad"
+},
+{
+"text": "明日から新学期だ",
+"emotion": "normal"
+},
+{
+"text": "将来どうしたらいいかわからない",
+"emotion": "calm"
+},
+{
+"text": "おじいちゃん元気？",
+"emotion": "normal"
+},
+{
+"text": "みんなで鍋を食べたよ、おいしかった",
+"emotion": "happy"
+},
+{
+"text": "おばあちゃんのお墓参りに行ってきた",
+"emotion": "sad"
+},
+{
+"text": "試験に落ちちゃった",
+"emotion": "sad"
+},
+{
+"text": "今日は雨だね",
+"emotion": "normal"
+},
+{
+"text": "運動会で一等賞だった",
+"emotion": "happy"
+},
+{
+"text": "毎日残業でくたくた",
+"emotion": "calm"
+},
+{
+"text": "戦争のころはどうだった？",
+"emotion": "normal"
+},
+{
+"text": "歌を歌えるようになった",
+"emotion": "happy"
+},
+{
+"text": "夜中に目が覚めちゃう",
+"emotion": "calm"
+},
+{
+"text": "ありがとうね、話を聞いてくれて",
+"emotion": "happy"
+},
+{
+"text": "猫が膝に乗ってきたよ",
+"emotion": "happy"
+},
+{
+"text": "最近みんなが冷たい気がする",
+"emotion": "sad"
+},
+{
+"text": "浜松まつりって何？",
+"emotion": "normal"
+}
+]

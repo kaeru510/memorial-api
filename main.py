@@ -204,8 +204,20 @@ EMOTION_PROMPT = ("次の発言に、やさしいおじいちゃん・おばあ�
                   "嬉しい話題・感謝・挨拶は happy、共感・励まし・労いは calm、悲しい話・寂しさは sad、質問への答えや説明は normal。\n発言: ")
 emotion_executor = ThreadPoolExecutor(max_workers=2)
 
+EMOTION_MODE = os.environ.get("EMOTION_MODE", "local").strip()  # local = 手元の小さいモデル（無料枠を使わない）、gemini = 今までの判定
+if EMOTION_MODE == "local":
+    import emotion_local
+    emotion_local.prewarm()
+
 def classify_emotion(message):
-    """Live の返事の感情（顔と合わせる）。相手の発言から 3.5 Flash Lite で判定（Live と並行、1.2秒で打ち切り）"""
+    """Live の返事の感情（顔と合わせる）。相手の発言から判定（Live と並行、1.2秒で打ち切り）。
+    既定は手元の小さいモデル（emotion_local、約3ミリ秒）。EMOTION_MODE=gemini で 3.5 Flash Lite"""
+    if EMOTION_MODE == "local":
+        try:
+            return normalize_emotion(emotion_local.classify(message))
+        except Exception as e:
+            print(f"⚠️ 感情の判定（手元）に失敗: {e}")
+            return "normal"
     try:
         r = gemini_client.models.generate_content(
             model=GEMINI_MODEL, contents=EMOTION_PROMPT + message,
