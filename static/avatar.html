@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>アバターの保存と読み込み</title>
+<style>
+  :root { --bg: #1a1a1e; --card: #26262b; --ink: #eee; --sub: #9a9aa3; --line: #3a3a42; --accent: #2979ff; --field: #1e1e24;
+          --ok: #3fb950; --warn: #d29922; --ng: #f85149; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", sans-serif; padding: 24px 16px 60px; }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 0 0 8px; display: flex; gap: 8px; align-items: center; }
+  h2 .num { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--line); font-size: 14px; }
+  .card.now h2 .num { background: var(--accent); }
+  .card.done h2 .num { background: var(--ok); }
+  p.lead { color: var(--sub); margin: 4px 0 16px; line-height: 1.7; font-size: 14px; }
+  a { color: #8ab4ff; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin: 12px 0; }
+  .card.off { opacity: .45; }
+  .card.now { border-color: var(--accent); }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--ink); }
+  button.danger { background: transparent; border: 1px solid #a33; color: #ff8a8a; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+  .status { color: var(--sub); font-size: 13px; line-height: 1.6; }
+  .msg { font-size: 14px; line-height: 1.7; margin: 8px 0 0; }
+  .msg.err { color: var(--ng); }
+  .person { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; border-top: 1px solid var(--line); padding: 10px 0; }
+  .person:first-child { border-top: 0; }
+  .person audio { width: 100%; max-width: 300px; height: 34px; }
+  .checks { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .checks td { border-top: 1px solid var(--line); padding: 8px 6px; vertical-align: top; line-height: 1.6; }
+  .checks td.mark { font-size: 18px; width: 2em; text-align: center; }
+  .checks .val { color: var(--sub); font-size: 13px; white-space: nowrap; }
+  .lv-ok { color: var(--ok); } .lv-warn { color: var(--warn); } .lv-ng { color: var(--ng); }
+  .faces { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+  .faces figure { margin: 0; text-align: center; }
+  .faces img { width: 150px; height: 150px; object-fit: cover; border-radius: 8px; border: 2px solid transparent; cursor: pointer; }
+  .faces img.sel { border-color: var(--accent); }
+  .bar { height: 8px; background: var(--field); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+  .bar div { height: 100%; background: var(--accent); width: 0; transition: width .5s; }
+  .listen { display: grid; grid-template-columns: 9em 1fr; gap: 8px; align-items: center; font-size: 14px; margin-top: 8px; }
+  .listen audio { width: 100%; height: 34px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; background: var(--sub); }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.ng { background: var(--ng); }
+  .sum { width: 100%; border-collapse: collapse; font-size: 14px; margin-top: 8px; }
+  .sum td { border-top: 1px solid var(--line); padding: 6px; }
+  .sum td:first-child { color: var(--sub); width: 8em; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p><a href="/">← アバターに戻る</a></p>
+  <h1>アバターの保存と読み込み</h1>
+  <p class="lead">アバターを1つのファイル（ZIP）にまとめて保存します。別のパソコンのこのアプリで読み込むと、同じ顔・声・人柄・会話の記憶で話します。ファイルには本人の顔と声が入っているので、渡す相手に気をつけてください。</p>
+
+  <div class="card">
+    <h2>今のアバター</h2>
+    <table class="sum" id="now"></table>
+  </div>
+
+  <div class="card">
+    <h2>保存する（書き出し）</h2>
+    <p class="status">顔・声・人柄・家族・会話の記憶をまとめます。声のモデルがあるので約400 MB になります。</p>
+    <div class="row"><button id="bExport">書き出す</button><span class="status" id="exText"></span></div>
+    <div class="row" id="exDone"></div>
+  </div>
+
+  <div class="card">
+    <h2>読み込む</h2>
+    <p class="status">書き出したファイルを選びます。今のアバターは写しに残してから入れ替えるので、あとで戻せます。顔は作り直さないので、すぐ話せます。</p>
+    <div class="row"><input type="file" id="fImport" accept=".zip"><button id="bImport" disabled>読み込む</button></div>
+    <div class="bar" id="upBar" style="display:none"><div></div></div>
+    <p class="msg" id="imText"></p>
+    <table class="sum" id="imSum"></table>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const table = (el, o) => { el.innerHTML = Object.entries(o || {}).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join(""); };
+let S = null;
+async function poll() {
+  try { S = await (await fetch("/api/avatar/state")).json(); } catch (e) { return; }
+  table($("now"), S.now);
+  const j = S.job, run = j.state === "running";
+  $("bExport").disabled = run; $("bImport").disabled = run || !$("fImport").files.length;
+  if (j.kind === "export") {
+    $("exText").textContent = j.detail || "";
+    $("exText").className = "status" + (j.state === "error" ? " lv-ng" : "");
+    $("exDone").innerHTML = j.state === "done" ? `<a href="/api/avatar/export/file" download><button class="ghost">⬇ ファイルを受け取る</button></a>` : "";
+  }
+  if (j.kind === "import") {
+    $("imText").textContent = j.detail || "";
+    $("imText").className = "msg" + (j.state === "error" ? " err" : "");
+    table($("imSum"), j.state === "done" ? j.summary : null);
+  }
+}
+$("bExport").onclick = async () => {
+  const r = await fetch("/api/avatar/export", {method: "POST"});
+  if (!r.ok) alert((await r.json()).detail);
+  poll();
+};
+$("fImport").onchange = () => { $("bImport").disabled = !$("fImport").files.length; };
+$("bImport").onclick = () => {
+  const f = $("fImport").files[0];
+  if (!f || !confirm(`${f.name} を読み込みます。今のアバターは写しに残してから入れ替えます。よろしいですか？`)) return;
+  const fd = new FormData(); fd.append("file", f);
+  const x = new XMLHttpRequest();
+  $("upBar").style.display = ""; $("bImport").disabled = true;
+  x.upload.onprogress = e => { $("upBar").firstElementChild.style.width = (100 * e.loaded / e.total) + "%"; $("imText").textContent = "ファイルを渡しています..."; };
+  x.onload = () => { $("upBar").style.display = "none"; if (x.status !== 200) { try { $("imText").textContent = JSON.parse(x.responseText).detail; } catch (e) { $("imText").textContent = "読み込めませんでした"; } $("imText").className = "msg err"; } poll(); };
+  x.open("POST", "/api/avatar/import"); x.send(fd);
+};
+poll(); setInterval(poll, 3000);
+</script>
+</body>
+</html>

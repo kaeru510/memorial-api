@@ -284,12 +284,13 @@ def read_video_frames(path):
     cap.release()
     return frames
 
-def load_emotion_caches():
-    """保存済みの感情ループ（/content か Drive）を読み込む。通常ループとコマ数が違うもの（古いアバター用）は無視"""
+def load_emotion_caches(use_drive=True):
+    """保存済みの感情ループ（/content か Drive）を読み込む。通常ループとコマ数が違うもの（古いアバター用）は無視。
+    use_drive=False: /content のものだけ（手元のアプリから顔を受け取ったとき。Drive には前の顔の表情がある）"""
     for emo in EMOTION_NAMES:
         path = emotion_loop_path(emo)
         drive_path = f"{DRIVE_DIR}/base_avatar_loop_{emo}.mp4"
-        if not os.path.exists(path) and os.path.exists(drive_path):
+        if use_drive and not os.path.exists(path) and os.path.exists(drive_path):
             shutil.copy(drive_path, path)
         if not os.path.exists(path):
             continue
@@ -732,6 +733,15 @@ def warmup_pipeline():
     fast_process_pipeline(None, warm_wav)
     print(f"🔥 ウォームアップ完了 ({time.time() - t0:.2f}秒) - 初回の会話から高速に応答します", flush=True)
 
+def warmup_after_avatar():
+    """起動したときに顔がなかった（ボタンで起動した Colab）と、口パクの慣らし運転がされない。
+    最初の返事の口パクが遅れ、待っている声の変換が時間切れになって読み上げの声で話した（2026-12-13）。顔が来たら慣らす"""
+    try:
+        with gpu_lock:
+            warmup_pipeline()
+    except Exception as e:
+        print(f"⚠️ ウォームアップスキップ: {e}", flush=True)
+
 if gpu_face_tensor is not None:
     try:
         warmup_pipeline()
@@ -890,7 +900,102 @@ def api_tts_status():
         vc = {"ready": vc_live.state["ready"], "detail": vc_live.state["detail"], "model_id": vc_live.state.get("model_id")}
     except Exception:
         vc = {"ready": False, "detail": "なし"}
-    return {**aivis_state, "turn_support": True, "emotions": sorted(emotion_cache), "vc": vc}
+    return {**aivis_state, "turn_support": True, "emotions": sorted(emotion_cache), "vc": vc,
+            "avatar": avatar_info(quick=True)}
+
+# ------------------------------------------------------------------------------
+# アバター（顔）の受け渡し: 手元のアプリが顔のファイルを持ち、Colab が起動し直しても作り直さず戻す（2026-12-12）
+#   口パクの元（通常ループ＋顔の位置）と表情ごとのループ。作り直すと約12分、送れば数十秒
+# ------------------------------------------------------------------------------
+AVATAR_FILES = ["base_avatar_loop.mp4", "base_avatar_cache.npz"] + [f"base_avatar_loop_{e}.mp4" for e in EMOTION_NAMES]
+_avatar_id_cache = {}
+
+def avatar_id():
+    """今の顔のファイルの中身から作る名札（手元の写しと同じかを比べる）。ファイルがなければ None"""
+    import hashlib
+    h, found = hashlib.sha1(), False
+    for name in AVATAR_FILES:
+        p = f"/content/{name}"
+        if not os.path.exists(p):
+            continue
+        st = os.stat(p)
+        key = (p, st.st_size, st.st_mtime)
+        if _avatar_id_cache.get(p, (None,))[0] != key:
+            fh = hashlib.sha1()
+            with open(p, "rb") as f:
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    fh.update(b)
+            _avatar_id_cache[p] = (key, fh.hexdigest())
+        h.update(f"{name}:{_avatar_id_cache[p][1]}\n".encode())
+        found = True
+    return h.hexdigest()[:16] if found else None
+
+def avatar_info(quick=False):
+    info = {"frames": len(cached_frames), "fps": cached_fps, "emotions": sorted(emotion_cache),
+            "busy": setup_job["state"] == "running"}
+    if not quick or not info["busy"]:
+        info["id"] = avatar_id() if not info["busy"] else None
+    if not quick:
+        info["files"] = {n: os.path.getsize(f"/content/{n}") for n in AVATAR_FILES if os.path.exists(f"/content/{n}")}
+        info["emotion_presets"] = emotion_presets
+        info["motion_settings"] = motion_settings
+    return info
+
+@api_app.get("/api/avatar/info")
+def api_avatar_info():
+    return avatar_info()
+
+@api_app.get("/api/avatar/file/{name}")
+def api_avatar_file(name: str, offset: int = 0, size: int = 0):
+    """顔のファイルを渡す。Cloudflare のトンネルは長い受け取りが切れるので、offset/size で少しずつ渡せる"""
+    from fastapi import HTTPException, Response
+    if name not in AVATAR_FILES or not os.path.exists(f"/content/{name}"):
+        raise HTTPException(status_code=404, detail=f"{name} はありません")
+    path = f"/content/{name}"
+    total = os.path.getsize(path)
+    if size <= 0:
+        return FileResponse(path, headers={"X-Total-Size": str(total)})
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read(size)
+    return Response(data, media_type="application/octet-stream", headers={"X-Total-Size": str(total)})
+
+@api_app.post("/api/avatar/restore")
+def api_avatar_restore(files: list[UploadFile] = File(...), presets: str = Form("")):
+    """手元のアプリから顔のファイルを受け取って、作り直さずにその顔へ切り替える"""
+    from fastapi import HTTPException
+    if setup_job["state"] == "running":
+        raise HTTPException(status_code=409, detail="アバター生成中なので受け取れません")
+    got = {f.filename: f for f in files if f.filename in AVATAR_FILES}
+    if "base_avatar_loop.mp4" not in got or "base_avatar_cache.npz" not in got:
+        raise HTTPException(status_code=400, detail="通常ループ（base_avatar_loop.mp4）と顔の位置（base_avatar_cache.npz）が必要です")
+    tmp = "/content/avatar_restore_tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    for name, f in got.items():
+        with open(f"{tmp}/{name}", "wb") as out:
+            shutil.copyfileobj(f.file, out, 1 << 20)
+    with gpu_lock:  # 会話の口パク合成の合間に切り替える
+        emotion_cache.clear()
+        torch.cuda.empty_cache()
+        for name in AVATAR_FILES:  # 送られなかった表情は前の顔のものなので消す
+            if os.path.exists(f"/content/{name}"):
+                os.remove(f"/content/{name}")
+        for name in got:
+            shutil.move(f"{tmp}/{name}", f"/content/{name}")
+        ok = reload_avatar_cache()
+        load_emotion_caches(use_drive=False)
+    shutil.rmtree(tmp, ignore_errors=True)
+    if presets:
+        try:
+            emotion_presets.update({k: v for k, v in json.loads(presets).items() if k in EMOTION_NAMES})
+        except Exception as e:
+            print(f"⚠️ 表情の設定は受け取れませんでした: {e}")
+    if not ok:
+        raise HTTPException(status_code=500, detail="顔のファイルを読み込めませんでした")
+    print(f"✅ 手元のアプリから顔を受け取りました（{len(cached_frames)} コマ、表情: {sorted(emotion_cache)}）", flush=True)
+    threading.Thread(target=warmup_after_avatar, daemon=True).start()
+    return avatar_info()
 
 # 1回の返答（turn）の区間は並行してリクエストされる。音声合成だけは区間順に行い、
 # 各区間の開始コマ = 前の区間の終了コマ として頭の動きを連続させる。口パク合成は GPU を1本ずつ使う。
@@ -1033,6 +1138,7 @@ def run_setup_job(temp_img, kind="full"):
             progress("通常ループ生成中")
             setup_avatar(temp_img)
         build_emotion_loops(temp_img, progress=progress)
+        warmup_after_avatar()
         setup_job.update(state="done", detail="アバター生成完了" if kind == "full" else "感情ループ生成完了")
     except Exception as e:
         setup_job.update(state="error", detail=f"{type(e).__name__}: {e}")

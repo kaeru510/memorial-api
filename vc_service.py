@@ -83,7 +83,8 @@ elif S["mode"] == "v2":
     from omegaconf import DictConfig
     import yaml
     vcw = instantiate(DictConfig(yaml.safe_load(open("configs/v2/vc_wrapper.yaml", "r"))))
-    vcw.load_checkpoints(cfm_checkpoint_path=CKPT)  # AR は使わないが、読み込みの都合で元の重みを読む
+    # zero_shot: 学習しないで、Seed-VC の元の重みと見本の声だけで変換する（仮の声。2026-12-13）
+    vcw.load_checkpoints(cfm_checkpoint_path=None if S.get("zero_shot") else CKPT)  # AR は使わないが、読み込みの都合で元の重みを読む
     vcw.to(dev).eval()
     SR = vcw.sr
     with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.float16):  # 見本の声の準備（1回だけ）

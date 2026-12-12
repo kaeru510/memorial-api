@@ -127,6 +127,27 @@
     }
     .colab-edit-btn:hover { color: #fff; background: #333; }
 
+    /* 見た目・声・人柄の進み具合（2026-12-13） */
+    .progress-row { display: flex; gap: 12px; align-items: center; font-size: 12px; color: #aaa; flex-wrap: wrap; }
+    .prog { display: flex; align-items: center; gap: 6px; }
+    .plus-wrap, #micBtn, #plusBtn { flex: none; }
+    .prog .pbar { width: 64px; height: 6px; background: #1e1e24; border-radius: 3px; overflow: hidden; }
+    .prog .pbar div { height: 100%; background: #3fb950; width: 0; transition: width .6s; }
+    .plus-wrap { position: relative; }
+    .plus-menu { position: absolute; bottom: 56px; left: 0; background: #2f2f36; border: 1px solid #444; border-radius: 12px;
+                 padding: 6px; display: none; flex-direction: column; min-width: 230px; z-index: 20; box-shadow: 0 6px 20px #0008; }
+    .plus-menu.open { display: flex; }
+    .plus-menu button { background: transparent; border: 0; color: #eee; text-align: left; padding: 10px 12px; font-size: 14px;
+                        border-radius: 8px; cursor: pointer; }
+    .plus-menu button:hover { background: #3c3c46; }
+    .plus-menu small { display: block; color: #999; font-size: 11px; margin-top: 2px; }
+    .interview-btn { background: #3a3a44; color: #fff; font-size: 20px; width: 48px; height: 48px; flex: none;
+                     border-radius: 50%; border: none; cursor: pointer; }
+    .interview-btn.active { background: #ff9100; color: #111; }
+    .interview-bar { display: none; gap: 8px; align-items: center; font-size: 13px; color: #ffcc80; }
+    .interview-bar.on { display: flex; }
+    .interview-bar button { background: transparent; border: 1px solid #555; color: #ddd; border-radius: 8px; padding: 4px 10px;
+                            font-size: 12px; cursor: pointer; }
     .control-panel {
       padding: 20px;
       display: flex;
@@ -228,19 +249,41 @@
 
 
   <div class="control-panel">
+    <div class="progress-row" id="progressRow">
+      <span class="prog" id="pLook" title=""><span>👤 見た目</span><span class="pbar"><div></div></span></span>
+      <span class="prog" id="pVoice" title=""><span>🎙️ 声</span><span class="pbar"><div></div></span></span>
+      <span class="prog" id="pPersona" title=""><span>💭 人柄</span><span class="pbar"><div></div></span></span>
+      <button class="colab-edit-btn" id="undoBtn" onclick="undoPersona()" title="人柄を1つ前に戻す（直し・資料・答えを取り消す）">↶ 戻す</button>
+    </div>
     <div id="subtitle" class="chat-bubble">「話しかけてみてください（マイクまたは入力）」</div>
+    <div class="interview-bar" id="interviewBar">
+      <span id="interviewInfo">🗣 インタビュー中</span>
+      <button onclick="skipQuestion()">この質問はとばす</button>
+      <button onclick="endInterview()">終える</button>
+    </div>
     
     <div class="colab-status-row">
       <span>🧑 話している人:
         <select id="speakerSelect" class="colab-edit-btn" onchange="saveSpeaker(this.value)"></select>
       </span>
       <a href="/static/prep.html" class="colab-edit-btn" style="text-decoration:none">🎬 声と顔の準備</a>
+      <a href="/static/avatar.html" class="colab-edit-btn" style="text-decoration:none">📦 保存と読み込み</a>
       <a href="/static/persona.html" class="colab-edit-btn" style="text-decoration:none">⚙️ 人格・家族の設定</a>
     </div>
     <div class="input-row">
+      <div class="plus-wrap">
+        <button id="plusBtn" class="icon-btn mic-btn" title="資料・写真を入れる／話し方を直す" onclick="togglePlus()">＋</button>
+        <div class="plus-menu" id="plusMenu">
+          <button onclick="pickMaterial('.txt,.md,.pdf')">📄 資料を入れる<small>手紙・メモ・日記・自分史（文章・PDF）</small></button>
+          <button onclick="pickMaterial('image/*')">🖼️ 思い出の写真を入れる<small>写っているものと説明から人柄に足す</small></button>
+          <button onclick="adjustPersona()">✏️ 話し方・性格を直す<small>例: もっとくだけた話し方に</small></button>
+        </div>
+        <input type="file" id="materialInput" style="display:none" onchange="sendMaterial(this)">
+      </div>
       <button id="micBtn" class="icon-btn mic-btn" title="マイクで話す" onclick="toggleRecognition()">🎤</button>
       <textarea id="textInput" placeholder="メッセージを入力またはマイクで発話..."></textarea>
       <button id="sendBtn" class="send-btn" onclick="sendMessage()">送信</button>
+      <button id="interviewBtn" class="interview-btn" title="インタビュー: AI が質問して、答えから人柄を育てる" onclick="toggleInterview()">🗣</button>
     </div>
 
     <div class="colab-status-row">
@@ -596,6 +639,7 @@
   async function sendMessage() {
     const text = textInput.value.trim();
     if (!text) return;
+    if (interview.on) { answerQuestion(text); return; }  // インタビュー中は、答えとして人柄に足す
 
     if (isListening && recognition) {
       recognition.stop();
@@ -750,6 +794,123 @@
       setControlsDisabled(false);
       input.value = "";
     }
+  }
+
+  // ====================================================
+  // 見た目・声・人柄の進み具合 ／ 資料・写真 ／ 話し方の直し ／ 1つ前に戻す ／ インタビュー（2026-12-13）
+  // ====================================================
+  async function loadProgress() {
+    try {
+      const p = await (await fetch("/api/progress")).json();
+      for (const [id, k] of [["pLook", "look"], ["pVoice", "voice"], ["pPersona", "persona"]]) {
+        const el = document.getElementById(id);
+        el.querySelector(".pbar div").style.width = p[k] + "%";
+        el.title = p.detail[k];
+      }
+      document.getElementById("undoBtn").disabled = !p.undo;
+      document.getElementById("undoBtn").style.opacity = p.undo ? 1 : .4;
+    } catch (e) {}
+  }
+  loadProgress();
+  setInterval(loadProgress, 30000);
+
+  function who() {
+    const sel = document.getElementById("speakerSelect");
+    if (!sel || sel.value === "guest") return { respondent: "", relation: "" };
+    const t = sel.options[sel.selectedIndex].text, m = t.match(/^(.*?)(?:（(.*)）)?$/);
+    return { respondent: m[1], relation: m[2] || "" };
+  }
+  function togglePlus() { document.getElementById("plusMenu").classList.toggle("open"); }
+  document.addEventListener("click", e => { if (!e.target.closest(".plus-wrap")) document.getElementById("plusMenu").classList.remove("open"); });
+
+  function pickMaterial(accept) {
+    const inp = document.getElementById("materialInput");
+    inp.accept = accept; inp.value = ""; inp.click();
+    document.getElementById("plusMenu").classList.remove("open");
+  }
+  async function sendMaterial(input) {
+    const f = input.files[0];
+    if (!f) return;
+    const note = prompt(f.type.startsWith("image/") ? "この写真の説明（いつ・どこで・誰と、など。なくても可）" : "この資料の説明（なくても可）", "");
+    if (note === null) return;
+    const fd = new FormData(), w = who();
+    fd.append("file", f); fd.append("note", note); fd.append("respondent", w.respondent); fd.append("relation", w.relation);
+    subtitle.innerText = `📄 「${f.name}」を読んでいます...`;
+    try {
+      const r = await fetch("/api/persona/material", { method: "POST", body: fd });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "読めませんでした");
+      subtitle.innerText = "💭 人柄に足しました:\n" + d.added.map(x => "・" + x).join("\n");
+    } catch (e) { subtitle.innerText = "⚠️ " + e.message; }
+    loadProgress();
+  }
+  async function adjustPersona() {
+    document.getElementById("plusMenu").classList.remove("open");
+    const text = prompt("どう直しますか？（例: もっとくだけた話し方に／怒るときは静かに怒る）", "");
+    if (!text || !text.trim()) return;
+    subtitle.innerText = "✏️ 人柄を直しています...";
+    try {
+      const r = await fetch("/api/persona/adjust", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, ...who() }) });
+      if (!r.ok) throw new Error((await r.json()).detail || "直せませんでした");
+      subtitle.innerText = `✏️ 「${text}」を人柄に入れました。話しかけて確かめてください（違ったら ↶ で戻せます）`;
+    } catch (e) { subtitle.innerText = "⚠️ " + e.message; }
+    loadProgress();
+  }
+  async function undoPersona() {
+    if (!confirm("人柄を1つ前の版に戻しますか？")) return;
+    const r = await fetch("/api/persona/undo", { method: "POST" });
+    subtitle.innerText = r.ok ? "↶ 人柄を1つ前に戻しました" : "⚠️ " + ((await r.json()).detail || "戻せませんでした");
+    loadProgress();
+  }
+
+  // インタビュー: AI が今の人柄から足りないことを質問し、答えをそのまま人柄に足す（話しかける欄で答える）
+  const interview = { on: false, qs: [], i: 0, saving: Promise.resolve(), n: 0 };
+  async function toggleInterview() { interview.on ? endInterview() : startInterview(); }
+  async function startInterview() {
+    interview.on = true; interview.n = 0;
+    document.getElementById("interviewBtn").classList.add("active");
+    document.getElementById("interviewBar").classList.add("on");
+    textInput.placeholder = "答えを入力、またはマイクで話してください";
+    await nextQuestions();
+  }
+  async function nextQuestions() {
+    subtitle.innerText = "🗣 質問を考えています...";
+    try {
+      const r = await fetch("/api/persona/followups", { method: "POST" });
+      interview.qs = (await r.json()).questions || []; interview.i = 0;
+    } catch (e) { interview.qs = []; }
+    if (!interview.qs.length) { subtitle.innerText = "⚠️ 質問を作れませんでした"; endInterview(); return; }
+    showQuestion();
+  }
+  function showQuestion() {
+    const q = interview.qs[interview.i];
+    document.getElementById("interviewInfo").innerText = `🗣 インタビュー中（答えた数 ${interview.n}）`;
+    subtitle.innerText = `🗣 ${q.q}` + (q.why ? `\n（ねらい: ${q.why}）` : "");
+  }
+  function answerQuestion(text) {
+    const q = interview.qs[interview.i], w = who();
+    textInput.value = "";
+    interview.n++;
+    // 人柄の作り直しは裏で順に（次の質問を待たせない）
+    interview.saving = interview.saving.then(() => fetch("/api/persona/extra", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items: [{ q: q.q, a: text }], ...w }) })).then(loadProgress).catch(() => {});
+    advance();
+  }
+  function skipQuestion() { if (interview.on) advance(); }
+  function advance() {
+    interview.i++;
+    if (interview.i < interview.qs.length) showQuestion(); else interview.saving.then(nextQuestions);
+  }
+  async function endInterview() {
+    interview.on = false;
+    document.getElementById("interviewBtn").classList.remove("active");
+    document.getElementById("interviewBar").classList.remove("on");
+    textInput.placeholder = "メッセージを入力またはマイクで発話...";
+    subtitle.innerText = interview.n ? `🗣 ${interview.n} 個の答えを人柄に足しています...` : "「話しかけてみてください（マイクまたは入力）」";
+    await interview.saving;
+    if (interview.n) subtitle.innerText = `🗣 ${interview.n} 個の答えを人柄に足しました。話しかけて確かめてください`;
+    loadProgress();
   }
 
   // Colab URL の自動監視と手動変更

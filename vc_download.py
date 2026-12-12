@@ -12,14 +12,14 @@ CHUNK = 16 * 1024 * 1024
 NAMES = ("model.pth", "ref.wav", "settings.json")
 
 
-def download_file(url, name, dest, headers=None, tries=6):
+def download_file(url, name, dest, headers=None, tries=6, endpoint="/api/vc/file"):
     part = dest + ".part"
     with open(part, "wb") as f:
         off, total = 0, None
         while total is None or off < total:
             for k in range(tries):
                 try:
-                    r = requests.get(f"{url}/api/vc/file/{name}", params={"offset": off, "size": CHUNK},
+                    r = requests.get(f"{url}{endpoint}/{name}", params={"offset": off, "size": CHUNK},
                                      headers=headers or {}, timeout=120)
                     r.raise_for_status()
                     total = int(r.headers["X-Total-Size"])
@@ -35,15 +35,15 @@ def download_file(url, name, dest, headers=None, tries=6):
     os.replace(part, dest)
 
 
-def download_direct(name, dest):
-    """Colab の窓口から /content/vc/<name> を受け取る。できなければ False"""
+def download_direct(name, dest, folder="content/vc"):
+    """Colab の窓口から /<folder>/<name> を受け取る。できなければ False"""
     try:
         import urllib.request
         import colab_launch
         if not colab_launch.ready()[0] or colab_launch.RUNTIME_ID not in colab_launch._runtimes():
             return False
         ci = colab_launch.call("get_runtime", {"name": f"runtimes/{colab_launch.RUNTIME_ID}"})["connectionInfo"]
-        rq = urllib.request.Request(f"{ci['url'].rstrip('/')}/files/content/vc/{name}",
+        rq = urllib.request.Request(f"{ci['url'].rstrip('/')}/files/{folder}/{name}",
                                     headers={"X-Colab-Runtime-Proxy-Token": ci["token"]})
         with urllib.request.urlopen(rq, timeout=600) as r, open(dest + ".part", "wb") as f:
             shutil.copyfileobj(r, f, 1 << 20)

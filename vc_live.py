@@ -41,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 state = {"ready": False, "detail": "未起動", "env_ready": False, "model": None, "model_id": None}
 _lock = threading.Lock()
 _proc = None
+_paused = {"on": False}  # アバター作りの間は、モデルが届いても変換サービスを動かさない
 
 
 def _step(msg):
@@ -76,6 +77,9 @@ def _start_service():
     """モデルと見本がそろっていれば変換サービスを（再）起動して、使えるまで待つ"""
     global _proc
     with _lock:
+        if _paused["on"]:  # アバター作りの途中にモデルが届いた。終わったら resume() で動かす（2026-12-13、途中で動いてメモリ不足になった）
+            _step("アバター作りの間は止めています（終わったら動かします）")
+            return
         if not (os.path.exists(MODEL) and os.path.exists(REF)):
             _step("学習したモデル待ち（ローカルの main.py が送ります）")
             return
@@ -128,16 +132,17 @@ def pause():
     顔の動き（LivePortrait）がメモリ不足で止まった（2026-12-12）"""
     global _proc
     with _lock:
+        _paused["on"] = True  # 動いていなくても止めた扱いにする（途中でモデルが届いても動かさないため）
         if _proc and _proc.poll() is None:
             _proc.terminate()
             _proc.wait(timeout=10)
-            state["ready"] = False
-            _step("アバター作りの間は止めています（今までの声で話します）")
-            return True
-    return False
+        state["ready"] = False
+        _step("アバター作りの間は止めています（今までの声で話します）")
+    return True
 
 
 def resume():
+    _paused["on"] = False
     threading.Thread(target=_start_service, daemon=True).start()
 
 

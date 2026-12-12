@@ -22,7 +22,7 @@ if sys.platform == "win32":
         sys.stderr.reconfigure(encoding="utf-8")
     except Exception:
         pass
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -129,6 +129,7 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 # 話している相手（家族）ごとの会話セッション。人格や記憶が更新されたら、保存済みの会話履歴から作り直す
 import brain
 import prep
+import avatar_pack
 _chat_sessions = {}  # person_id -> (brain.version, chat)
 
 def get_chat(person_id):
@@ -659,6 +660,8 @@ def poll_colab_tts():
             colab_turn_support = bool(data.get("turn_support"))
             detail = data.get("detail", f"HTTP {res.status_code}")
             vc = data.get("vc") or {}
+            if ready:  # Colab の顔が手元の写しと違えば送り直す（起動し直した Colab には顔がない）
+                avatar_pack.check_colab(url, data.get("avatar"))
         except Exception as e:
             ready, detail, url = False, f"接続不可: {type(e).__name__}", None
         if ready != colab_tts_ready or detail != last_detail:
@@ -713,6 +716,17 @@ prep.init(get_url=fetch_latest_colab_url, headers=TUNNEL_HEADERS, upload_model=u
           tts=lambda text: synthesize_speech(text, wait_sec=60),
           colab_status=lambda: {"connected": colab_tts_ready, "vc_ready": colab_vc_ready})
 app.include_router(prep.router)
+
+# アバターの書き出し・読み込み（/static/avatar.html）: 別の PC で同じアバターを動かすため
+def set_idle(frames, fps):
+    global IDLE_TOTAL_FRAMES, IDLE_FPS
+    IDLE_TOTAL_FRAMES, IDLE_FPS = int(frames), float(fps)
+
+avatar_pack.init(get_url=fetch_latest_colab_url, headers=TUNNEL_HEADERS, vc_dir=os.path.dirname(VC_MODEL_PATH),
+                 upload_model=upload_vc_model, static_dir=STATIC_DIR, face_path=FACE_IMG_PATH,
+                 brain_dir=brain.BRAIN_DIR, set_idle=set_idle, on_brain_changed=brain._bump,
+                 sync_idle=lambda: sync_idle_video())  # 下で定義
+app.include_router(avatar_pack.router)
 
 remote_executor = ThreadPoolExecutor(max_workers=4)  # 区間を並行して Colab に依頼する
 
@@ -1033,6 +1047,12 @@ def run_setup_job_on_colab(colab_url, face_path, t0, endpoint="/api/setup_avatar
 # 長時間かかるので通常の def（async にすると完了までサーバー全体が他のリクエストに応答しなくなる）
 @app.post("/upload_avatar")
 def upload_avatar(file: UploadFile = File(...)):
+    with avatar_pack.busy():
+        res = _upload_avatar(file)
+        avatar_pack.refresh_copy_after_setup()  # 新しい顔を手元に写す（Colab を起動し直しても作り直さないで済む）
+    return res
+
+def _upload_avatar(file):
     print("\n" + "=" * 50)
     print(f"📷 新しいアバター画像を受信: {file.filename}")
     print("=" * 50)
@@ -1117,7 +1137,10 @@ def setup_emotions():
     face_path = os.path.join(BASE_DIR, "face.jpg")
     print("\n🎭 感情ループの生成を Colab に依頼します（約15分）...")
     try:
-        done = run_setup_job_on_colab(fetch_latest_colab_url(), face_path, t0, "/api/setup_emotions_start", 1800)
+        with avatar_pack.busy():
+            done = run_setup_job_on_colab(fetch_latest_colab_url(), face_path, t0, "/api/setup_emotions_start", 1800)
+            if done:
+                avatar_pack.refresh_copy_after_setup()
     except HTTPException:
         raise
     except Exception as e:
@@ -1264,6 +1287,62 @@ def api_persona_lines():
 @app.post("/api/persona/feedback")
 def api_persona_feedback(req: PersonaExtraRequest):
     return brain.add_feedback(gemini_client, GEMINI_MODEL, req.items, req.respondent, req.relation)
+
+# 資料（手紙・メモ・PDF・写真）から人柄に足す ／ 言葉で直す ／ 1つ前に戻す（2026-12-13）
+MATERIAL_TYPES = {".txt": "text/plain", ".md": "text/plain", ".pdf": "application/pdf",
+                  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+                  ".heic": "image/heic"}
+
+@app.post("/api/persona/material")
+def api_persona_material(file: UploadFile = File(...), note: str = Form(""), respondent: str = Form(""),
+                         relation: str = Form("")):
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    mime = MATERIAL_TYPES.get(ext) or (file.content_type if (file.content_type or "").startswith(("image/", "text/")) else None)
+    if not mime:
+        raise HTTPException(status_code=400, detail="文章（.txt）・PDF・写真（.jpg .png）を入れてください")
+    content = file.file.read()
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="20 MB までのファイルにしてください")
+    try:
+        return brain.add_material(gemini_client, GEMINI_MODEL, file.filename, mime, content, note, respondent, relation)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+class AdjustRequest(BaseModel):
+    text: str
+    respondent: str = ""
+    relation: str = ""
+
+@app.post("/api/persona/adjust")
+def api_persona_adjust(req: AdjustRequest):
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="どう直すかを書いてください")
+    return brain.adjust(gemini_client, GEMINI_MODEL, req.text, req.respondent, req.relation)
+
+@app.post("/api/persona/undo")
+def api_persona_undo():
+    res = brain.undo()
+    if res is None:
+        raise HTTPException(status_code=404, detail="戻せる前の版がありません")
+    return res
+
+@app.get("/api/progress")
+def api_progress():
+    """見た目・声・人柄がどこまでできているか（画面の上に出す）"""
+    face = os.path.exists(FACE_IMG_PATH)
+    emos = [e for e in ("happy", "calm", "sad") if os.path.exists(os.path.join(STATIC_DIR, f"avatar_idle_{e}.mp4"))]
+    look = 0 if not face else 60 + 40 * len(emos) // 3
+    voice_trained = os.path.exists(VC_MODEL_PATH)
+    voice = 100 if voice_trained else 0
+    data = brain.get_persona()
+    comp = brain.completeness(data["responses"])["all"]
+    bonus = min(30, 3 * (len(data.get("extra", [])) + len(data.get("feedback", []))) + 5 * len(data.get("materials", [])))
+    persona = min(100, comp + bonus) if data.get("prompt") else 0
+    return {"look": look, "voice": voice, "persona": persona, "undo": brain.history_count(),
+            "detail": {"look": f"写真{'あり' if face else 'なし'}・表情 {len(emos)}/3",
+                       "voice": "学習した声" if voice_trained else "まだ（読み上げの声）",
+                       "persona": f"質問 {comp}%・追加の答え {len(data.get('extra', []))}・判定 {len(data.get('feedback', []))}"
+                                  f"・資料 {len(data.get('materials', []))}・直し {len(data.get('adjustments', []))}"}}
 
 @app.get("/api/people")
 def api_people():

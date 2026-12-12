@@ -21,6 +21,8 @@ BRAIN_DIR = os.path.join(BASE_DIR, "brain")
 PERSONA_PATH = os.path.join(BRAIN_DIR, "persona.json")
 PEOPLE_PATH = os.path.join(BRAIN_DIR, "people.json")
 LOG_DIR = os.path.join(BRAIN_DIR, "logs")
+HISTORY_DIR = os.path.join(BRAIN_DIR, "persona_history")  # 人物設定の前の版（1つ前に戻すため）
+HISTORY_KEEP = 30
 GUEST_ID = "guest"
 MEMORY_UPDATE_EVERY = 4      # 何往復ごとに記憶を更新するか
 MAX_FACTS = 40
@@ -146,6 +148,9 @@ def build_persona_prompt(client, model, responses, extra=""):
         "・家族で答えが違うときは、両方を残す（例: 孫には甘いが、娘には厳しい）\n"
         "・一人称、話し方（方言・語尾）、口癖、性格、価値観、好きなもの、人生の背景、家族、場面ごとの言い方の例を含める\n"
         "・家族が直した本当の言い方がある場合は、それを最も重く見て、話し方の例にそのまま入れる\n"
+        "・家族からの直しの指示があれば、それに合う設定にする（話し方を変える指示なら、話し方の例もそれに合わせる）\n"
+        "・家族が入れた資料から分かったことは事実として使ってよい。資料にある本人の文は、話し方の例にそのまま入れる\n"
+        "・情報がない項目は、項目ごと書かない（「指定がないため〜」「〜は不明」のような説明は書かない）\n"
         "・セリフの判定の場面は AI が想像したもので、場面に出てくる人物や出来事は事実として扱わない（話し方の手がかりにだけ使う）\n"
         "・場面ごとの言い方の例は、家族が書いた・直した・⭕にしたセリフだけを使い、新しく作らない\n"
         "・箇条書きで、400〜900字程度。前置きや説明文は不要で、設定だけを書く\n\n"
@@ -175,6 +180,14 @@ def _extra_text(data):
             f"- {f['scene']} → 本当は: {f['correction'].strip()}（AI の案「{f['line']}」は違う）" for f in fixed))
     if bad:
         parts.append("■ 家族が「この人らしくない」と判定したセリフ（こうは言わない）\n" + "\n".join(f"- {f['scene']} → {f['line']}" for f in bad))
+    mats = data.get("materials", [])
+    if mats:
+        parts.append("■ 家族が入れた資料（手紙・メモ・写真など）から分かったこと\n" + "\n".join(
+            f"- [{m['source']}] {x}" for m in mats for x in m.get("facts", [])))
+    adj = data.get("adjustments", [])
+    if adj:
+        parts.append("■ 家族からの直しの指示（新しいものほど優先。答えと食い違うときは指示に従う）\n" + "\n".join(
+            f"- {a['text']}（{a.get('respondent') or '家族'}）" for a in adj))
     return "\n\n".join(parts)
 
 
@@ -185,9 +198,101 @@ def _rebuild(client, model, data, prompt_override=None):
         merged.update({k: v for k, v in r["answers"].items() if _answered(v)})
     data.update(answers=merged, prompt=prompt, updated=time.strftime("%Y-%m-%d %H:%M"))
     with _lock:
+        _save_history()
         _write(PERSONA_PATH, data)
         _bump()
     return {**data, "completeness": completeness(data["responses"])}
+
+
+def _save_history():
+    """今の人物設定を前の版として残す（_lock の中で呼ぶ）"""
+    if not os.path.exists(PERSONA_PATH):
+        return
+    os.makedirs(HISTORY_DIR, exist_ok=True)
+    import shutil
+    shutil.copy(PERSONA_PATH, os.path.join(HISTORY_DIR, time.strftime("%Y%m%d_%H%M%S") + f"_{_uuid.uuid4().hex[:4]}.json"))
+    old = sorted(os.listdir(HISTORY_DIR))
+    for n in old[:-HISTORY_KEEP]:
+        os.remove(os.path.join(HISTORY_DIR, n))
+
+
+def history_count():
+    return len(os.listdir(HISTORY_DIR)) if os.path.isdir(HISTORY_DIR) else 0
+
+
+def undo():
+    """人物設定を1つ前の版に戻す。戻せたら新しい設定、前の版がなければ None"""
+    with _lock:
+        if not history_count():
+            return None
+        last = sorted(os.listdir(HISTORY_DIR))[-1]
+        os.replace(os.path.join(HISTORY_DIR, last), PERSONA_PATH)
+        _bump()
+    data = get_persona()
+    return {**data, "completeness": completeness(data["responses"])}
+
+
+def _overlap(a, b):
+    """a の2文字の組のうち、b にもあるものの割合（言い換えた重複を見分ける）"""
+    pa = {a[i:i + 2] for i in range(len(a) - 1)}
+    pb = {b[i:i + 2] for i in range(len(b) - 1)}
+    return len(pa & pb) / len(pa) if pa else 1.0
+
+
+def add_material(client, model, name, mime, content, note="", respondent="", relation=""):
+    """家族が入れた資料（文章・PDF・写真）から、その人らしさが分かることを取り出して人物設定に足す。
+    取り出したこと（facts）も返す（何が足されたかを画面に見せるため）"""
+    from google.genai import types
+    instruction = (
+        "以下はある実在の人物について、その家族が入れた資料です（手紙・メモ・日記・写真など）。"
+        "この人物になりきって会話する AI のために、資料から分かることを短い箇条書きで取り出してください。\n"
+        "条件:\n"
+        "・その人の経歴・出来事・好きなもの・人間関係・価値観・口癖や言い回し・話し方の特徴を取り出す\n"
+        "・資料に書かれている・写っていることだけ。推測で事実を作らない（写真なら、写っているものと家族の説明から分かることだけ）\n"
+        "・本人の言葉がそのまま書いてあれば、言い回しとして「」付きでそのまま残す\n"
+        "・本人が書いた文章（手紙・日記など）なら、話し方の特徴を必ず取り出す: 一人称、方言・語尾（例: 語尾が「〜とる」「〜ぞ」）、"
+        "相手の呼び方、よく使う言い回し。さらに、その人らしい文を2〜3個「本人の文: 「…」」の形でそのまま残す\n"
+        "・1項目は60字以内、最大15項目。「〜は分からない」「〜は含まれていない」のような説明は書かない\n"
+        '・出力は JSON の配列（文字列の配列）\n'
+        + (f"\n家族の説明: {note}\n" if note else "")
+    )
+    if mime.startswith("image/"):
+        instruction = (
+            "以下はある実在の人物について、その家族が入れた思い出の写真と、家族の説明です。"
+            "この人物になりきって会話する AI のために、思い出として話せることを短い箇条書きで取り出してください。\n"
+            "条件:\n"
+            "・家族の説明はそのまま別に残すので、説明に書かれていることは繰り返さない（言い換えもしない）\n"
+            "・写真からは、その人の暮らし・趣味・好きなもの・一緒にいる人・場所・出来事が分かることだけを足す\n"
+            "・服の色・背景の色・表情のような、思い出話に使えない見た目のことは書かない\n"
+            "・写っていない・説明にないことは作らない。「〜は分からない」のような説明は書かない\n"
+            "・1項目は60字以内、最大8項目。分かることがなければ空の配列\n"
+            "・出力は JSON の配列（文字列の配列）\n"
+            + (f"\n家族の説明: {note}\n" if note else "")
+        )
+    if mime.startswith("text/"):
+        parts = [instruction + "\n【資料】\n" + content.decode("utf-8", errors="replace")[:30000]]
+    else:
+        parts = [types.Part.from_bytes(data=content, mime_type=mime), instruction]
+    res = client.models.generate_content(model=model, contents=parts, config=types.GenerateContentConfig(
+        temperature=0.2, max_output_tokens=1500, response_mime_type="application/json"))
+    facts = [str(x).strip() for x in json.loads(res.text or "[]") if str(x).strip()][:15]
+    if mime.startswith("image/") and note.strip():  # 家族の説明は家族が書いた事実なので、AI に任せずそのまま入れる
+        facts = [f"写真の思い出: {note.strip()[:200]}"] + [f for f in facts if _overlap(f, note) < 0.5]
+    if not facts:
+        raise ValueError("写真だけでは分かることがありませんでした。いつ・どこで・誰と、などの説明を付けてください"
+                         if mime.startswith("image/") else "資料から、その人について分かることが見つかりませんでした")
+    data = get_persona()
+    data.setdefault("materials", []).append({"source": name, "note": note, "facts": facts, "respondent": respondent,
+                                             "relation": relation, "time": time.strftime("%Y-%m-%d %H:%M")})
+    return {**_rebuild(client, model, data), "added": facts}
+
+
+def adjust(client, model, text, respondent="", relation=""):
+    """家族の言葉での直し（例: もっとくだけた話し方に）を残して人物設定を作り直す"""
+    data = get_persona()
+    data.setdefault("adjustments", []).append({"text": text.strip(), "respondent": respondent, "relation": relation,
+                                               "time": time.strftime("%Y-%m-%d %H:%M")})
+    return _rebuild(client, model, data)
 
 
 def save_persona(client, model, answers, prompt_override=None, respondent="", relation=""):

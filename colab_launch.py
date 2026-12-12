@@ -197,6 +197,16 @@ def stop():
 _status_t = [0.0]
 
 
+def _server_running(sid):
+    try:
+        r = call("execute_code", {"session": sid, "executionId": str(uuid.uuid4()),
+                                  # [c] で、問い合わせの sh 自身に当たらないように
+                                  "code": "import subprocess;print('RUNNING' if subprocess.run('pgrep -f \"[c]olab_server.py\"',shell=True,capture_output=True).stdout.strip() else 'NONE')"})
+        return "RUNNING" in (r.get("stdout") or "")
+    except Exception:
+        return True  # 分からないときは動いている扱い（起動し直して会話を止めないように）
+
+
 def status():
     """借りている GPU があるか（1分おきにだけ問い合わせる）"""
     if state["state"] != "starting" and time.time() - _status_t[0] > 60 and ready()[0]:
@@ -207,13 +217,18 @@ def status():
             return state  # 問い合わせに失敗したときは今の表示のまま
         if RUNTIME_ID in names:
             state["runtime"] = RUNTIME_ID
-            if state["state"] in ("idle", "error"):
-                state.update(state="started", detail="動いています")
             if not state.get("session"):  # アプリを起動し直したとき。知らせ（keepalive）を続ける
                 try:
                     state["session"] = call("create_session", {"parent": f"runtimes/{RUNTIME_ID}"})["name"]
                 except Exception:
                     pass
+            if state["state"] in ("idle", "error") and state.get("session"):
+                # GPU は借りてあっても、アプリの本体が動いているとは限らない（借りた直後にアプリを起動し直すと
+                # 本体を起動する前で止まる。2026-12-13 の試験で起きた）。動いていなければ起動のボタンで起動し直せるようにする
+                if _server_running(state["session"]):
+                    state.update(state="started", detail="動いています")
+                else:
+                    state.update(state="idle", detail="GPU は借りてありますが、アプリの本体が動いていません。起動を押してください")
             if state.get("session"):
                 _keepalive_start()
         elif state["state"] == "started":
