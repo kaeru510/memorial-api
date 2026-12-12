@@ -306,6 +306,10 @@ def build_emotion_loops(face_img_path, emotions=EMOTION_NAMES, progress=None):
     for n, emo in enumerate(emotions, 1):
         if progress:
             progress(f"感情ループ生成中 {n}/{len(emotions)} ({emo})")
+        # 作り直す表情の前の版を GPU から外してから作る（前の版を載せたままだと LivePortrait がメモリ不足で止まる。2026-12-12）
+        with gpu_lock:
+            emotion_cache.pop(emo, None)
+        torch.cuda.empty_cache()
         preset = emotion_presets[emo]
         frames, fps = render_idle_loop_frames(face_img_path, expression=preset.get("expression"),
                                               eye_open=preset.get("eye_open", 1.0), tag=emo)
@@ -1015,8 +1019,17 @@ def run_setup_job(temp_img, kind="full"):
     def progress(msg):
         setup_job["detail"] = msg
         print(f"🎭 {msg}", flush=True)
+    paused = False
     try:
+        try:  # 声の変換サービスを止めて GPU のメモリを空ける（載せたままだと顔の動きがメモリ不足で止まる。2026-12-12）
+            import vc_live
+            paused = vc_live.pause()
+        except Exception as e:
+            print(f"ℹ️ 声の変換サービスを止められませんでした: {e}", flush=True)
         if kind == "full":
+            with gpu_lock:  # 前のアバターの表情は使えなくなるので、先に GPU から外す
+                emotion_cache.clear()
+            torch.cuda.empty_cache()
             progress("通常ループ生成中")
             setup_avatar(temp_img)
         build_emotion_loops(temp_img, progress=progress)
@@ -1025,6 +1038,12 @@ def run_setup_job(temp_img, kind="full"):
         setup_job.update(state="error", detail=f"{type(e).__name__}: {e}")
     finally:
         setup_job["elapsed"] = round(time.time() - setup_job["started"], 1)
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        if paused:
+            vc_live.resume()
         if os.path.exists(temp_img):
             try:
                 os.remove(temp_img)

@@ -122,6 +122,25 @@ def setup_worker():
         _step(f"準備に失敗（今までの方式を使います）: {e}")
 
 
+def pause():
+    """GPU を大きく使う作業（アバター作り）の間、変換サービスを止める。止めたら True（あとで resume）。
+    T4 の 15GB に 変換サービス 3.4GB・口パクと顔の動き 9.4GB・AivisSpeech 1.1GB が載っていて、
+    顔の動き（LivePortrait）がメモリ不足で止まった（2026-12-12）"""
+    global _proc
+    with _lock:
+        if _proc and _proc.poll() is None:
+            _proc.terminate()
+            _proc.wait(timeout=10)
+            state["ready"] = False
+            _step("アバター作りの間は止めています（今までの声で話します）")
+            return True
+    return False
+
+
+def resume():
+    threading.Thread(target=_start_service, daemon=True).start()
+
+
 train_state = {"state": "idle", "detail": "", "elapsed": 0.0, "id": None}
 TRAIN_DIR = "/content/vc_train"
 TRAIN_LOG = "/content/vc_train.log"
@@ -174,8 +193,8 @@ def _train_worker(zip_path, steps, run_id):
         os.makedirs(VC_DIR, exist_ok=True)
         shutil.copy(cfm[-1], MODEL)
         shutil.copy(ref, REF)
-        json.dump({"id": run_id, "mode": "v2", "steps": 6, "cfg": 0.0, "prompt_sec": 15, "ctx_sec": 2.0, "first_seg": [1.8, 2.2],
-                   "note": f"Colab で学習（文 {len(clips)}個、CFM {steps}回）。2d の形"},
+        json.dump({"id": run_id, "mode": "v2", "steps": 4, "cfg": 0.0, "prompt_sec": 15, "ctx_sec": 2.0, "first_seg": [1.8, 2.2],
+                   "note": f"Colab で学習（文 {len(clips)}個、CFM {steps}回）。2d の形（計算4回、2026-12-12 の通しで決めた）"},
                   open(SETTINGS, "w", encoding="utf-8"), ensure_ascii=False)
         if os.path.exists("/content/drive/MyDrive"):
             try:
@@ -256,6 +275,8 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
 
     @api_app.post("/api/vc/upload")
     def api_vc_upload(model: UploadFile = File(...), ref: UploadFile = File(...), settings: UploadFile = File(None)):
+        if train_state["state"] == "running":  # 学習中に前の声を送られると、学習した声と取り合いになる
+            raise HTTPException(status_code=409, detail="声の学習中です")
         os.makedirs(VC_DIR, exist_ok=True)
         for up, dest in [(model, MODEL), (ref, REF)]:
             with open(dest + ".tmp", "wb") as f:
@@ -295,6 +316,31 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
     @api_app.get("/api/vc/train_status")
     def api_vc_train_status():
         return train_state
+
+    @api_app.get("/api/vc/file/{name}")
+    def api_vc_file(name: str, offset: int = 0, size: int = 0):
+        """今使っている声（学習したモデル・見本・設定）を手元に持ち帰る（準備のページ。Drive がなくても次回また送れるように）。
+        offset・size で一部分ずつ（トンネルは長い1回の受け取りが途中で切れるので。vc_download.py）"""
+        from fastapi import Response
+        path = dict((n, p) for n, p in FILES).get(name)
+        if not path or not os.path.exists(path):
+            raise HTTPException(status_code=404, detail=f"{name} がありません")
+        total = os.path.getsize(path)
+        if size <= 0:
+            return FileResponse(path, headers={"X-Total-Size": str(total)})
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read(size)
+        return Response(content=data, media_type="application/octet-stream", headers={"X-Total-Size": str(total)})
+
+    @api_app.post("/api/vc/convert_test")
+    def api_vc_convert_test(audio: UploadFile = File(...)):
+        """試しの声: 渡された声（wav）をまるごと今の声に変換して返す（準備のページで聞いて確かめる）"""
+        if not state["ready"]:
+            raise HTTPException(status_code=503, detail=f"声変換は未準備: {state['detail']}")
+        wav, sec = convert_wav(audio.file.read(), 0.0)
+        from fastapi import Response
+        return Response(content=wav, media_type="audio/wav", headers={"X-VC-Sec": f"{sec:.3f}"})
 
     @api_app.post("/api/generate_from_audio_vc")
     def api_generate_from_audio_vc(

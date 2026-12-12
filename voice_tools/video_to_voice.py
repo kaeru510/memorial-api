@@ -8,12 +8,14 @@ video_to_voice.py - ふだんの様子の動画1本から、アバターの声�
            終わればそのまま学習した声で話す。--face を付けると、続けてその顔の候補でアバター（口パク・待機の動き）も作り直す
 
 Colab はアプリのサーバー（colab_server.py）が動いていること。URL は .env の NTFY_TOPIC から受け取る（--colab で指定も可）。
-学習したモデルは Colab と Google Drive に置き、手元には設定（voice_data/seedvc_live/settings.json）だけを書く。
+学習した声は手元の voice_data/seedvc_live に持ち帰る（前の声は seedvc_live_前_<日時> に残す）。
+ブラウザでするときは、アプリの「🎬 声と顔の準備」（prep.py）。こちらはデータの確かめと試しの声もある。
 """
 import argparse
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -92,11 +94,14 @@ def main():
     st = wait(url, "/api/vc/train_status")
     if st.get("state") != "done":
         sys.exit(f"声の学習に失敗しました: {st.get('detail')}")
+    # 学習した声を手元の本番のフォルダに持ち帰る（Colab が止まっても次回また送れるように）。前の声は _前_<日時> に残す
     vdir = os.path.join(ROOT, "voice_data", "seedvc_live")
+    if os.path.isdir(vdir) and os.listdir(vdir):
+        shutil.copytree(vdir, f"{vdir}_前_{time.strftime('%Y%m%d_%H%M%S')}")
     os.makedirs(vdir, exist_ok=True)
-    json.dump({"id": run_id, "mode": "v2", "steps": 6, "cfg": 0.0, "prompt_sec": 15, "ctx_sec": 2.0, "first_seg": [1.8, 2.2],
-               "model_on_colab": True, "video": os.path.basename(a.video), "clips": info["dataset"]["clips"]},
-              open(os.path.join(vdir, "settings.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    sys.path.insert(0, ROOT)
+    import vc_download
+    vc_download.download_all(url, vdir, H)
     print(f"✅ 声の学習が終わり、アプリは学習した声（{run_id}）で話します")
     if a.face:  # 学習と同時だと GPU を取り合うので、声のあとに
         face = os.path.join(a.outdir, f"顔の候補_{a.face}.jpg")

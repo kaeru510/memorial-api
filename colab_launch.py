@@ -1,0 +1,221 @@
+"""
+colab_launch.py - アプリのボタンから Colab（GPU）を起動・停止する（Colab を開いて ▶ を押さなくてよいように。2026-12-12）
+
+Colab の公式 MCP の窓口（https://colaboratory.googleapis.com/mcp）を直接たたく。
+最初に1回だけ、この PC で Google にログインしておく（gcloud）:
+  gcloud auth application-default login --scopes=https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/cloud-platform
+  gcloud auth application-default set-quota-project <Colab API を有効にしたプロジェクト>
+プロジェクトは .env の COLAB_PROJECT（なければ gcloud の quota project）。
+
+起動すると: GPU（T4）を借りる → GitHub から memorial-api を取る → 手元の Colab 用ファイル（colab_server.py など）で
+上書きする（手元のアプリと Colab の版をそろえる）→ colab_server.py を裏で動かす。URL は今まで通り ntfy で届く。
+"""
+import base64
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.request
+import uuid
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUNTIME_ID = os.environ.get("COLAB_RUNTIME_ID", "memorial-app")
+ACCEL = os.environ.get("COLAB_ACCELERATOR", "T4")
+# Colab で動くファイル（手元の版を送る）
+COLAB_FILES = ["colab_server.py", "vc_live.py", "vc_service.py"]
+GCLOUD = os.path.expandvars(r"%LOCALAPPDATA%\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd")
+
+state = {"state": "idle", "detail": "", "runtime": None}
+_lock = threading.Lock()
+
+
+def _gcloud(*args):
+    exe = GCLOUD if os.path.exists(GCLOUD) else "gcloud"
+    r = subprocess.run([exe, *args], capture_output=True, text=True, timeout=60)
+    return r.stdout.strip()
+
+
+def _project():
+    p = os.environ.get("COLAB_PROJECT", "").strip()
+    if p:
+        return p
+    try:
+        adc = json.load(open(os.path.join(os.environ.get("APPDATA", ""), "gcloud", "application_default_credentials.json")))
+        return adc.get("quota_project_id", "")
+    except Exception:
+        return ""
+
+
+_ready_cache = {"t": 0, "v": (False, "")}
+
+
+def ready():
+    """ボタンで起動できる状態か（gcloud のログインが済んでいるか）。(ok, 理由)。5分おきにだけ確かめる"""
+    if time.time() - _ready_cache["t"] < 300:
+        return _ready_cache["v"]
+    _ready_cache.update(t=time.time(), v=_ready())
+    return _ready_cache["v"]
+
+
+def _ready():
+    try:
+        tok = _gcloud("auth", "application-default", "print-access-token")
+    except Exception as e:
+        return False, f"gcloud が見つかりません（{type(e).__name__}）。Colab を開いて ▶ で起動してください"
+    if not tok or " " in tok:
+        return False, "Google へのログインがまだです（colab_launch.py の先頭の手順を1回だけ）"
+    if not _project():
+        return False, "Colab API のプロジェクトが分かりません（.env に COLAB_PROJECT=...）"
+    return True, ""
+
+
+def call(tool, args):
+    tok = _gcloud("auth", "application-default", "print-access-token")
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+    req = urllib.request.Request("https://colaboratory.googleapis.com/mcp", body.encode(), {
+        "Authorization": "Bearer " + tok, "x-goog-user-project": _project(), "content-type": "application/json",
+        "accept": "application/json, text/event-stream"})
+    txt = urllib.request.urlopen(req, timeout=600).read().decode("utf-8")
+    if not txt.lstrip().startswith("{"):  # SSE のときは最後の data: 行
+        txt = [l[5:] for l in txt.splitlines() if l.startswith("data:")][-1]
+    d = json.loads(txt)
+    if "error" in d:
+        raise RuntimeError(d["error"])
+    r = d["result"]
+    if r.get("isError"):
+        raise RuntimeError(r["content"][0]["text"])
+    return r.get("structuredContent") or json.loads(r["content"][0]["text"])
+
+
+def _runtimes():
+    try:
+        return [r["name"].split("/")[-1] for r in call("list_runtimes", {}).get("runtimes", [])]
+    except Exception:
+        return []
+
+
+def _upload(rid, local, remote):
+    c = call("get_runtime", {"name": f"runtimes/{rid}"})["connectionInfo"]
+    url, tok = c["url"].rstrip("/"), c["token"]
+    parts = remote.split("/")
+    for i in range(1, len(parts)):
+        rq = urllib.request.Request(f"{url}/api/contents/{'/'.join(parts[:i])}", json.dumps({"type": "directory"}).encode(),
+                                    {"X-Colab-Runtime-Proxy-Token": tok, "content-type": "application/json"}, method="PUT")
+        try:
+            urllib.request.urlopen(rq, timeout=60)
+        except Exception:
+            pass
+    b = {"type": "file", "format": "base64", "content": base64.b64encode(open(local, "rb").read()).decode()}
+    rq = urllib.request.Request(f"{url}/api/contents/{remote}", json.dumps(b).encode(),
+                                {"X-Colab-Runtime-Proxy-Token": tok, "content-type": "application/json"}, method="PUT")
+    urllib.request.urlopen(rq, timeout=300)
+
+
+START_CODE = r'''
+import os, shutil, subprocess
+if not os.path.exists('/content/memorial-api'):
+    subprocess.run('git clone -q https://github.com/kaeru510/memorial-api.git /content/memorial-api', shell=True, check=True)
+for f in FILES:
+    shutil.copy(f'/content/up/{f}', f'/content/memorial-api/{f}')
+subprocess.run('pkill -f colab_server.py; pkill -f vc_service.py', shell=True)
+env = dict(os.environ, NTFY_TOPIC=TOPIC, TUNNEL_MODE='cloudflare')
+subprocess.Popen('nohup python3 /content/memorial-api/colab_server.py > /content/server.log 2>&1 &', shell=True, env=env)
+print('started')
+'''
+
+
+def _start_worker(topic):
+    try:
+        state.update(state="starting", detail="GPU を借りています...")
+        if RUNTIME_ID not in _runtimes():
+            call("create_runtime", {"runtimeId": RUNTIME_ID, "runtime": {"runtimeSpec": {
+                "accelerator": ACCEL, "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}})
+        state["runtime"] = RUNTIME_ID
+        sid = call("create_session", {"parent": f"runtimes/{RUNTIME_ID}"})["name"]
+        state["detail"] = "アプリの部品を送っています..."
+        for f in COLAB_FILES:
+            _upload(RUNTIME_ID, os.path.join(HERE, f), f"content/up/{f}")
+        code = f"FILES = {COLAB_FILES!r}\nTOPIC = {topic!r}\n" + START_CODE
+        r = call("execute_code", {"session": sid, "code": code, "executionId": str(uuid.uuid4())})
+        if "started" not in (r.get("stdout") or ""):
+            raise RuntimeError(r.get("stderr") or r.get("executionError") or "起動の命令が通りませんでした")
+        state.update(state="started", detail="起動しました。準備（モデルの読み込み）に5〜10分かかります", started_at=time.time(),
+                     session=sid)
+        _keepalive_start()
+    except Exception as e:
+        state.update(state="error", detail=f"起動に失敗: {e}")
+
+
+_ka = {"thread": None}
+
+
+def _keepalive():
+    """何もしないで放っておくと Colab に GPU を取り上げられる（2026-12-12、起動から約50分で消えた）。
+    アプリが動いている間、5分おきに小さな命令を送って、使っていることを知らせる"""
+    while state.get("runtime") and state["state"] == "started":
+        time.sleep(300)
+        try:
+            call("execute_code", {"session": state["session"], "code": "1", "executionId": str(uuid.uuid4())})
+        except Exception as e:
+            print(f"ℹ️ Colab への知らせに失敗: {e}", flush=True)
+
+
+def _keepalive_start():
+    if not (_ka["thread"] and _ka["thread"].is_alive()):
+        _ka["thread"] = threading.Thread(target=_keepalive, daemon=True)
+        _ka["thread"].start()
+
+
+def start(topic):
+    with _lock:
+        if state["state"] == "starting":
+            return state
+        ok, why = ready()
+        if not ok:
+            state.update(state="error", detail=why)
+            return state
+        if not topic:
+            state.update(state="error", detail=".env に NTFY_TOPIC がありません")
+            return state
+        state.update(state="starting", detail="準備中...")
+        threading.Thread(target=_start_worker, args=(topic,), daemon=True).start()
+        return state
+
+
+def stop():
+    """GPU を返す（借りっぱなしだと Colab の使える時間が減る）"""
+    try:
+        if RUNTIME_ID in _runtimes():
+            call("delete_runtime", {"name": f"runtimes/{RUNTIME_ID}"})
+        state.update(state="idle", detail="止めました", runtime=None)
+    except Exception as e:
+        state.update(state="error", detail=f"止められませんでした: {e}")
+    return state
+
+
+_status_t = [0.0]
+
+
+def status():
+    """借りている GPU があるか（1分おきにだけ問い合わせる）"""
+    if state["state"] != "starting" and time.time() - _status_t[0] > 60 and ready()[0]:
+        _status_t[0] = time.time()
+        try:
+            names = [r["name"].split("/")[-1] for r in call("list_runtimes", {}).get("runtimes", [])]
+        except Exception:
+            return state  # 問い合わせに失敗したときは今の表示のまま
+        if RUNTIME_ID in names:
+            state["runtime"] = RUNTIME_ID
+            if state["state"] in ("idle", "error"):
+                state.update(state="started", detail="動いています")
+            if not state.get("session"):  # アプリを起動し直したとき。知らせ（keepalive）を続ける
+                try:
+                    state["session"] = call("create_session", {"parent": f"runtimes/{RUNTIME_ID}"})["name"]
+                except Exception:
+                    pass
+            if state.get("session"):
+                _keepalive_start()
+        elif state["state"] == "started":
+            state.update(state="idle", detail="止まっています（Colab の時間切れなど）", runtime=None)
+    return state

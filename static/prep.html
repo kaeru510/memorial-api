@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>声と顔の準備</title>
+<style>
+  :root { --bg: #1a1a1e; --card: #26262b; --ink: #eee; --sub: #9a9aa3; --line: #3a3a42; --accent: #2979ff; --field: #1e1e24;
+          --ok: #3fb950; --warn: #d29922; --ng: #f85149; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", sans-serif; padding: 24px 16px 60px; }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 0 0 8px; display: flex; gap: 8px; align-items: center; }
+  h2 .num { display: inline-grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: var(--line); font-size: 14px; }
+  .card.now h2 .num { background: var(--accent); }
+  .card.done h2 .num { background: var(--ok); }
+  p.lead { color: var(--sub); margin: 4px 0 16px; line-height: 1.7; font-size: 14px; }
+  a { color: #8ab4ff; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin: 12px 0; }
+  .card.off { opacity: .45; }
+  .card.now { border-color: var(--accent); }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer; }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--ink); }
+  button.danger { background: transparent; border: 1px solid #a33; color: #ff8a8a; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+  .status { color: var(--sub); font-size: 13px; line-height: 1.6; }
+  .msg { font-size: 14px; line-height: 1.7; margin: 8px 0 0; }
+  .msg.err { color: var(--ng); }
+  .person { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; border-top: 1px solid var(--line); padding: 10px 0; }
+  .person:first-child { border-top: 0; }
+  .person audio { width: 100%; max-width: 300px; height: 34px; }
+  .checks { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .checks td { border-top: 1px solid var(--line); padding: 8px 6px; vertical-align: top; line-height: 1.6; }
+  .checks td.mark { font-size: 18px; width: 2em; text-align: center; }
+  .checks .val { color: var(--sub); font-size: 13px; white-space: nowrap; }
+  .lv-ok { color: var(--ok); } .lv-warn { color: var(--warn); } .lv-ng { color: var(--ng); }
+  .faces { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
+  .faces figure { margin: 0; text-align: center; }
+  .faces img { width: 150px; height: 150px; object-fit: cover; border-radius: 8px; border: 2px solid transparent; cursor: pointer; }
+  .faces img.sel { border-color: var(--accent); }
+  .bar { height: 8px; background: var(--field); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+  .bar div { height: 100%; background: var(--accent); width: 0; transition: width .5s; }
+  .listen { display: grid; grid-template-columns: 9em 1fr; gap: 8px; align-items: center; font-size: 14px; margin-top: 8px; }
+  .listen audio { width: 100%; height: 34px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; background: var(--sub); }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.ng { background: var(--ng); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <p><a href="/">← アバターに戻る</a></p>
+  <h1>声と顔の準備</h1>
+  <p class="lead">本人が話している動画を1本入れると、声と顔を用意します。途中で、データに問題がないかを確かめます。動画や声はこのパソコンと、自分の Colab の中だけで使います。</p>
+
+  <div class="card" id="cColab">
+    <h2><span class="num">0</span>Colab（GPU）</h2>
+    <div class="status" id="colabText">確認中...</div>
+    <div class="row" id="colabBtns"></div>
+  </div>
+
+  <div class="card" id="c1">
+    <h2><span class="num">1</span>動画を入れる</h2>
+    <p class="status">本人が話している動画（家族の集まり・ビデオ通話の録画など）。本人の声が合わせて2分以上あると良いです。ほかの人が話していても、あとで本人を選べます。</p>
+    <div class="row">
+      <input type="file" id="video" accept="video/*,audio/*">
+      <button id="btnUpload" onclick="upload()">入れる</button>
+    </div>
+    <div class="msg" id="m1"></div>
+  </div>
+
+  <div class="card" id="c2">
+    <h2><span class="num">2</span>本人を選ぶ</h2>
+    <p class="status">話している人ごとに分けました。見本を聞いて、本人を選んでください。</p>
+    <div id="people"></div>
+    <div class="msg" id="m2"></div>
+  </div>
+
+  <div class="card" id="c3">
+    <h2><span class="num">3</span>データの確かめ</h2>
+    <table class="checks" id="checks"></table>
+    <div class="msg" id="m3"></div>
+    <div class="row" id="trainRow"></div>
+  </div>
+
+  <div class="card" id="c4">
+    <h2><span class="num">4</span>声の学習</h2>
+    <p class="status">Colab で本人の声を学習します（約7〜10分）。この間アプリは前の声で話します。</p>
+    <div class="bar"><div id="trainBar"></div></div>
+    <div class="msg" id="m4"></div>
+  </div>
+
+  <div class="card" id="c5">
+    <h2><span class="num">5</span>試しの声を聞く</h2>
+    <div id="listen"></div>
+    <div class="msg" id="m5"></div>
+    <div class="row" id="decideRow"></div>
+  </div>
+
+  <div class="card" id="c6">
+    <h2><span class="num">6</span>顔（アバター）</h2>
+    <p class="status">動画から顔の候補を選びました。使う顔を選んでください（作るのに20〜30分かかります）。手持ちの写真を使うときは、アバターの画面の「📷 写真を変更」から。</p>
+    <table class="checks" id="faceCheck"></table>
+    <div class="faces" id="faces"></div>
+    <div class="row"><button id="btnFace" onclick="makeAvatar()" disabled>この顔でアバターを作る</button></div>
+    <div class="msg" id="m6"></div>
+  </div>
+
+  <div class="row"><button class="ghost" onclick="resetAll()">最初からやり直す</button>
+    <a href="/static/persona.html">人格・家族の設定へ →</a></div>
+</div>
+
+<script>
+const MARK = { ok: "○", warn: "△", ng: "✕" };
+const BUSY = ["analyzing", "picking", "training", "testing"];
+let S = {}, faceSel = null, avatarBusy = false, lastKey = "";
+
+async function api(path, opt = {}) {
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.detail || `エラー ${r.status}`);
+  return j;
+}
+const $ = id => document.getElementById(id);
+const file = name => `/api/prep/file/${encodeURIComponent(name)}?j=${S.job}`;
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+
+function checkRows(list) {
+  return (list || []).map(c => `<tr><td class="mark lv-${c.level}">${MARK[c.level]}</td>
+    <td><b>${esc(c.name)}</b> <span class="val">${esc(c.value)}</span><br>${esc(c.msg)}</td></tr>`).join("");
+}
+
+function card(id, mode) { $(id).className = "card " + mode; }
+
+function render() {
+  const st = S.step || "empty", busy = BUSY.includes(st);
+  // 0. Colab
+  const c = S.colab || {}, L = S.launch || {};
+  let ct = c.vc_ready ? `<span class="dot ok"></span>つながっています（声の学習・変換ができます）`
+         : c.connected ? `<span class="dot warn"></span>つながっています。声の部分を準備中です（起動から5〜10分）`
+         : L.state === "starting" || L.state === "started" ? `<span class="dot warn"></span>${esc(L.detail)}`
+         : `<span class="dot ng"></span>つながっていません`;
+  if (L.state === "error") ct += `<br><span class="lv-ng">${esc(L.detail)}</span>`;
+  $("colabText").innerHTML = ct;
+  $("colabBtns").innerHTML = S.launch_ready
+    ? (L.runtime || c.connected
+        ? `<button class="ghost" onclick="colab('stop')">Colab を止める（使い終わったら）</button>`
+        : `<button onclick="colab('start')" ${L.state === "starting" ? "disabled" : ""}>Colab を起動する</button>`)
+    : (c.connected ? "" : `<span class="status">colab_start.ipynb を Colab で開いて ▶ を押してください（ボタンで起動するには、最初に1回だけ Google へのログインが必要です）</span>`);
+
+  // 1. 動画
+  const after = k => ["choose", "picking", "checked", "training", "testing", "trial", "done"].indexOf(st) >= k;
+  card("c1", st === "empty" || st === "error" ? "now" : "done");
+  $("btnUpload").disabled = busy || S.trial;
+  $("m1").className = "msg" + (st === "error" ? " err" : "");
+  $("m1").innerHTML = st === "analyzing" ? "⏳ " + esc(S.detail)
+    : st === "error" ? esc(S.detail)
+    : S.video_name ? `入れた動画: ${esc(S.video_name)}（${Math.round((S.video_info || {}).duration || 0)}秒）` : "";
+
+  // 2. 本人を選ぶ
+  card("c2", !after(0) ? "off" : st === "choose" ? "now" : "done");
+  const key = JSON.stringify([S.job, S.people, S.pick, st === "choose" || st === "checked"]);
+  if (key !== lastKey) {
+    lastKey = key;
+    $("people").innerHTML = (S.people || []).map(p => `<div class="person">
+      <b>人${p.id}${S.pick === p.id ? "（選んだ人）" : ""}</b>
+      <div><audio controls preload="none" src="${file(p.sample)}"></audio>
+        <div class="status"><span class="lv-${p.level}">${MARK[p.level]}</span> 話した長さ ${Math.round(p.seconds)}秒（${p.segments}区間）</div></div>
+      <button ${st === "choose" || st === "checked" ? "" : "disabled"} onclick="pick(${p.id})">この人が本人</button></div>`).join("");
+  }
+  $("m2").innerHTML = st === "picking" ? "⏳ " + esc(S.detail) : st === "choose" ? esc(S.detail) : "";
+
+  // 3. 確かめ
+  card("c3", !S.checks ? "off" : st === "checked" ? "now" : "done");
+  $("checks").innerHTML = checkRows(S.checks);
+  $("m3").className = "msg" + (S.checks && !S.can_train ? " err" : "");
+  $("m3").innerHTML = st === "checked" ? esc(S.detail) : "";
+  const warn = (S.checks || []).some(c => c.level === "warn");
+  $("trainRow").innerHTML = st === "checked" && S.can_train
+    ? `<button onclick="train()" ${c.vc_ready ? "" : "disabled"}>${warn ? "△ を確かめたので、学習する" : "声を学習する"}</button>
+       ${c.vc_ready ? "" : '<span class="status">Colab の準備ができると押せます</span>'}` : "";
+
+  // 4. 学習
+  card("c4", !S.train && !["training", "testing"].includes(st) ? "off" : ["training", "testing"].includes(st) ? "now" : "done");
+  const el = (S.train || {}).elapsed || 0;
+  $("trainBar").style.width = (st === "training" ? Math.min(95, el / 480 * 100) : S.train ? 100 : 0) + "%";
+  $("m4").innerHTML = ["training", "testing"].includes(st)
+    ? `⏳ ${esc(st === "testing" ? S.detail : (S.train || {}).detail || S.detail)}（${Math.floor(el / 60)}分${el % 60}秒）`
+    : S.train && S.train.minutes ? `学習が終わりました（${S.train.minutes}分）` : "";
+
+  // 5. 試しの声
+  card("c5", !S.test ? "off" : st === "trial" ? "now" : "done");
+  const T = S.test || {};
+  $("listen").innerHTML = S.test ? `
+    <div class="listen"><span>本人の見本</span><audio controls preload="none" src="${file("ref.wav")}"></audio>
+      <span>学習した声</span><audio controls preload="none" src="${file(T.out || "test.wav")}"></audio>
+      <span class="status">変換する前の声<br>（${esc(T.src_label || "")}）</span><audio controls preload="none" src="${file(T.src || "test_src.wav")}"></audio>
+      ${T.ja ? `<span>日本語の文</span><audio controls preload="none" src="${file("test_ja.wav")}"></audio>` : ""}</div>
+    <table class="checks" style="margin-top:8px">${checkRows([S.test])}</table>` : "";
+  $("m5").innerHTML = st === "trial" || st === "done" ? esc(S.detail) : "";
+  $("decideRow").innerHTML = st === "trial"
+    ? `<button onclick="decide('accept')">この声を使う</button><button class="danger" onclick="decide('reject')">使わない（前の声に戻す）</button>` : "";
+
+  // 6. 顔
+  card("c6", !S.face_check ? "off" : avatarBusy ? "now" : "");
+  $("faceCheck").innerHTML = checkRows(S.face_check ? [S.face_check] : []);
+  const fk = JSON.stringify([S.job, S.faces, faceSel, !!S.face_check]);
+  if ($("faces").dataset.k !== fk) {
+    $("faces").dataset.k = fk;
+    $("faces").innerHTML = S.face_check ? (S.faces || []).map((f, i) =>
+      `<figure><img src="${file(f.file)}" class="${faceSel === f.file ? "sel" : ""}" onclick="faceSel='${f.file}';render()">
+       <figcaption class="status">候補${i + 1}</figcaption></figure>`).join("") : "";
+  }
+  $("btnFace").disabled = !faceSel || avatarBusy || busy;
+}
+
+async function refresh() {
+  try { S = await api("/api/prep/state"); render(); } catch (e) { console.error(e); }
+}
+async function act(fn, msgId) {
+  try { S = { ...S, ...(await fn()) }; render(); } catch (e) { $(msgId).className = "msg err"; $(msgId).innerText = e.message; }
+  refresh();
+}
+function upload() {
+  const f = $("video").files[0];
+  if (!f) { $("m1").innerText = "動画を選んでください"; return; }
+  const fd = new FormData(); fd.append("file", f);
+  $("m1").innerText = "⏳ 送っています...";
+  act(() => api("/api/prep/video", { method: "POST", body: fd }), "m1");
+}
+const post = (path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+function pick(id) { act(() => post("/api/prep/pick", { person: id }), "m2"); }
+function train() { act(() => post("/api/prep/train", { steps: 1000 }), "m3"); }
+function decide(what) { act(() => post(`/api/prep/${what}`), "m5"); }
+function colab(what) { act(async () => ({ launch: await post(`/api/colab/${what}`) }), "colabText"); }
+function resetAll() { if (confirm("今の準備を消して、最初からやり直しますか？（使っている声は変わりません）")) act(() => post("/api/prep/reset"), "m1"); }
+
+async function makeAvatar() {
+  avatarBusy = true; render();
+  $("m6").className = "msg"; $("m6").innerText = "⏳ アバターを作っています（20〜30分。このページを閉じないでください）";
+  try {
+    const blob = await (await fetch(file(faceSel))).blob();
+    const fd = new FormData(); fd.append("file", blob, "face.jpg");
+    const r = await fetch("/upload_avatar", { method: "POST", body: fd });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || r.status);
+    $("m6").innerText = "✅ アバターができました。アバターの画面で話しかけてみてください";
+  } catch (e) { $("m6").className = "msg err"; $("m6").innerText = "アバターを作れませんでした: " + e.message; }
+  avatarBusy = false; render();
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

@@ -128,6 +128,7 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 # 話している相手（家族）ごとの会話セッション。人格や記憶が更新されたら、保存済みの会話履歴から作り直す
 import brain
+import prep
 _chat_sessions = {}  # person_id -> (brain.version, chat)
 
 def get_chat(person_id):
@@ -678,6 +679,9 @@ def poll_colab_tts():
 
 def upload_vc_model(url):
     """学習した声のモデルと見本を Colab に送る（本人の声なので GitHub には置かず、ここから直接送る）"""
+    if prep.trial_active():  # 準備のページで学習した声を試している間は、前の声で上書きしない
+        print("ℹ️ 準備のページで声を学習・試し中なので、前の声は送りません")
+        return
     try:  # Colab で学習した声（voice_tools/video_to_voice.py）はモデルが Colab と Drive にだけある。手元の古いモデルで上書きしない
         if json.load(open(VC_SETTINGS_PATH, encoding="utf-8")).get("model_on_colab"):
             print("ℹ️ 学習した声は Colab（Drive）にあります。Colab が別の声を使っているときは video_to_voice.py で学習し直してください")
@@ -700,6 +704,15 @@ def upload_vc_model(url):
         print(f"⚠️ 学習した声のモデルの送信に失敗: {e}")
 
 threading.Thread(target=poll_colab_tts, daemon=True).start()
+
+# ====================================================
+# 準備のページ（/static/prep.html）: 動画 → 本人を選ぶ → データの確かめ → 声の学習 → 試しの声 → 使う／戻す
+# ====================================================
+prep.init(get_url=fetch_latest_colab_url, headers=TUNNEL_HEADERS, upload_model=upload_vc_model,
+          vc_dir=os.path.dirname(VC_MODEL_PATH), topic=NTFY_TOPIC,
+          tts=lambda text: synthesize_speech(text, wait_sec=60),
+          colab_status=lambda: {"connected": colab_tts_ready, "vc_ready": colab_vc_ready})
+app.include_router(prep.router)
 
 remote_executor = ThreadPoolExecutor(max_workers=4)  # 区間を並行して Colab に依頼する
 
