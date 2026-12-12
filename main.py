@@ -678,6 +678,12 @@ def poll_colab_tts():
 
 def upload_vc_model(url):
     """学習した声のモデルと見本を Colab に送る（本人の声なので GitHub には置かず、ここから直接送る）"""
+    try:  # Colab で学習した声（voice_tools/video_to_voice.py）はモデルが Colab と Drive にだけある。手元の古いモデルで上書きしない
+        if json.load(open(VC_SETTINGS_PATH, encoding="utf-8")).get("model_on_colab"):
+            print("ℹ️ 学習した声は Colab（Drive）にあります。Colab が別の声を使っているときは video_to_voice.py で学習し直してください")
+            return
+    except Exception:
+        pass
     if not (os.path.exists(VC_MODEL_PATH) and os.path.exists(VC_REF_PATH)):
         print(f"⚠️ 学習した声のモデルが見つかりません: {VC_MODEL_PATH}")
         return

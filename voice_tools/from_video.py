@@ -239,8 +239,9 @@ def main():
                 if e2 - s2 >= 1.5:
                     n += 1
                     sf.write(os.path.join(ds, f"v_{n:03d}.wav"), hi[int(s2 * 44100):int(e2 * 44100)], 44100)
-        longest = max(mine, key=lambda x: x[1] - x[0])  # 見本の声: 一番長い区間の頭から6秒
-        sf.write(os.path.join(args.outdir, "ref.wav"), hi[int(longest[0] * 44100):int(min(longest[1], longest[0] + 6) * 44100)], 44100)
+        # 見本の声: 長い区間から順につないで15秒（6秒だと声の高さがずれる。2026-12-10 の試験）
+        ref = np.concatenate([hi[int(s * 44100):int(e * 44100)] for s, e in sorted(mine, key=lambda x: x[0] - x[1])])
+        sf.write(os.path.join(args.outdir, "ref.wav"), ref[: 15 * 44100], 44100)
         info["dataset"] = {"pick": args.pick, "clips": n, "seconds": people[args.pick]["seconds"]}
     json.dump(info, open(os.path.join(args.outdir, "結果.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     for f in ("_音16k.wav", "_音44k.wav"):

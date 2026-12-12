@@ -122,6 +122,79 @@ def setup_worker():
         _step(f"準備に失敗（今までの方式を使います）: {e}")
 
 
+train_state = {"state": "idle", "detail": "", "elapsed": 0.0, "id": None}
+TRAIN_DIR = "/content/vc_train"
+TRAIN_LOG = "/content/vc_train.log"
+
+
+def _train_worker(zip_path, steps, run_id):
+    """本人の声の文（wav）と見本 ref.wav から、Seed-VC V2 の声の質の部分（CFM）を学習して、そのまま使う声にする。
+    話し方の部分（AR）は学習しない（2分半で学習すると片言になる。2026-12-11）。"""
+    global _proc
+    import glob
+    import zipfile
+    t0 = time.time()
+
+    def step(msg):
+        train_state.update(detail=msg, elapsed=round(time.time() - t0, 1))
+        print(f"🎓 [声の学習] {msg}", flush=True)
+    try:
+        train_state.update(state="running", id=run_id)
+        shutil.rmtree(TRAIN_DIR, ignore_errors=True)
+        data = f"{TRAIN_DIR}/data"
+        os.makedirs(data)
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(TRAIN_DIR + "/in")
+        wavs = sorted(glob.glob(f"{TRAIN_DIR}/in/**/*.wav", recursive=True))
+        ref = next((w for w in wavs if os.path.basename(w) == "ref.wav"), None)
+        clips = [w for w in wavs if w != ref]
+        if ref is None or len(clips) < 2:
+            raise RuntimeError(f"ref.wav と学習用の文が2つ以上いります（文 {len(clips)}個、ref {'あり' if ref else 'なし'}）")
+        if len(clips) % 2:  # 文の数が奇数だと最後の組が1つになり、学習が止まる（2026-12-11 JSUT で起きた）
+            clips = clips[:-1]
+        for i, w in enumerate(clips):
+            shutil.copy(w, f"{data}/{i:04d}.wav")
+        if not state["env_ready"]:
+            step("Seed-VC の環境を準備中...")
+            _setup_env()
+        step(f"学習中（文 {len(clips)}個、{steps}回）。この間は今までの声で話します")
+        with _lock:  # 学習と変換で GPU を取り合わないよう、変換サービスは止める
+            if _proc and _proc.poll() is None:
+                _proc.terminate()
+                _proc.wait(timeout=10)
+            state["ready"] = False
+        cmd = [SVC_PY, "-m", "accelerate.commands.launch", "--num_processes", "1", "train_v2.py", "--dataset-dir", data,
+               "--run-name", run_id, "--batch-size", "2", "--max-steps", str(steps), "--max-epochs", "10000",
+               "--save-every", str(steps), "--num-workers", "0", "--train-cfm"]
+        r = subprocess.run(cmd, cwd=SVC_DIR, stdout=open(TRAIN_LOG, "w"), stderr=subprocess.STDOUT,
+                           env=dict(os.environ, MPLBACKEND="Agg"))
+        cfm = sorted(glob.glob(f"{SVC_DIR}/runs/{run_id}/CFM_epoch_*.pth"), key=os.path.getmtime)
+        if r.returncode != 0 or not cfm:
+            raise RuntimeError(f"学習が止まりました（ログ: {TRAIN_LOG}）")
+        os.makedirs(VC_DIR, exist_ok=True)
+        shutil.copy(cfm[-1], MODEL)
+        shutil.copy(ref, REF)
+        json.dump({"id": run_id, "mode": "v2", "steps": 6, "cfg": 0.0, "prompt_sec": 15, "ctx_sec": 2.0, "first_seg": [1.8, 2.2],
+                   "note": f"Colab で学習（文 {len(clips)}個、CFM {steps}回）。2d の形"},
+                  open(SETTINGS, "w", encoding="utf-8"), ensure_ascii=False)
+        if os.path.exists("/content/drive/MyDrive"):
+            try:
+                os.makedirs(DRIVE_VC, exist_ok=True)
+                for name, src in FILES:
+                    shutil.copy(src, f"{DRIVE_VC}/{name}")
+            except Exception as e:
+                print(f"⚠️ [声の学習] Drive への保存をスキップ: {e}", flush=True)
+        shutil.rmtree(f"{SVC_DIR}/runs/{run_id}", ignore_errors=True)
+        step("学習した声で変換サービスを起動中...")
+        _start_service()
+        train_state["state"] = "done" if state["ready"] else "error"
+        step("完了（学習した声を使っています）" if state["ready"] else f"起動できませんでした: {state['detail']}")
+    except Exception as e:
+        train_state["state"] = "error"
+        step(f"失敗: {e}")
+        threading.Thread(target=_start_service, daemon=True).start()  # 前のモデルに戻す
+
+
 def convert_wav(wav_bytes, ctx_sec=0.0):
     """ctx_sec: 先頭の何秒が直前の声（文脈）か。文脈ごと変換して、かたまりの部分だけ返してもらう"""
     r = requests.post(f"{URL}/convert", data=wav_bytes, headers={"Content-Type": "audio/wav", "X-Ctx-Sec": f"{ctx_sec:.4f}"},
@@ -205,6 +278,23 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
                 print(f"⚠️ [声変換] Drive への保存をスキップ: {e}", flush=True)
         threading.Thread(target=_start_service, daemon=True).start()
         return {"ok": True}
+
+    @api_app.post("/api/vc/train")
+    def api_vc_train(data: UploadFile = File(...), steps: int = Form(1000)):
+        """data = 本人の声の文（wav）と ref.wav を入れた zip（voice_tools/from_video.py --pick の dataset と ref.wav）"""
+        if train_state["state"] == "running":
+            raise HTTPException(status_code=409, detail="声の学習はすでに実行中です")
+        path = "/content/vc_train_upload.zip"
+        with open(path, "wb") as f:
+            shutil.copyfileobj(data.file, f)
+        run_id = f"trained_{time.strftime('%Y%m%d_%H%M%S')}"
+        train_state.update(state="running", detail="受け取りました", elapsed=0.0, id=run_id)
+        threading.Thread(target=_train_worker, args=(path, int(steps), run_id), daemon=True).start()
+        return {"ok": True, "id": run_id}
+
+    @api_app.get("/api/vc/train_status")
+    def api_vc_train_status():
+        return train_state
 
     @api_app.post("/api/generate_from_audio_vc")
     def api_generate_from_audio_vc(
