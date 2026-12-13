@@ -6,6 +6,39 @@
   <title>AI アバター対話</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    /* 2026-12-13 企画書の並び: 上の帯（進み具合・戻す｜保存・その他）、字幕、下の入力（＋・入力欄・インタビュー） */
+    .top-bar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: #202025; position: relative; }
+    .top-bar .progress-row { flex: 1; gap: 10px; }
+    .top-bar .prog .pbar { width: 36px; }
+    .top-bar .prog { gap: 4px; font-size: 11px; }
+    .top-right { display: flex; gap: 6px; align-items: center; }
+    .top-btn { background: #33333a; color: #fff; border: 1px solid #444; border-radius: 16px; padding: 6px 12px;
+               font-size: 13px; cursor: pointer; white-space: nowrap; }
+    .top-btn:hover { background: #3f3f48; }
+    .top-btn.icon { padding: 6px 10px; }
+    .drop { position: absolute; top: 48px; right: 10px; background: #2f2f36; border: 1px solid #444; border-radius: 12px;
+            padding: 8px; display: none; flex-direction: column; gap: 2px; min-width: 260px; z-index: 30; box-shadow: 0 6px 20px #0008; }
+    .drop.open { display: flex; }
+    .drop a, .drop button, .drop label { background: transparent; border: 0; color: #eee; text-align: left; padding: 9px 10px;
+            font-size: 14px; border-radius: 8px; cursor: pointer; text-decoration: none; display: block; }
+    .drop a:hover, .drop button:hover, .drop label:hover { background: #3c3c46; }
+    .drop small { display: block; color: #999; font-size: 11px; margin-top: 2px; }
+    .drop .sec { color: #888; font-size: 11px; padding: 8px 10px 2px; }
+    .drop .row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 13px; color: #ccc; }
+    .drop select { background: #1e1e24; color: #eee; border: 1px solid #444; border-radius: 6px; padding: 4px; flex: 1; font-size: 13px; }
+    .drop hr { border: 0; border-top: 1px solid #444; margin: 4px 0; }
+    .drop .note { color: #8fd18f; font-size: 12px; padding: 6px 10px; }
+    .reveal { display: none !important; }
+    .input-row.typing .reveal { display: flex !important; align-items: center; justify-content: center; }
+    .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #33333a; color: #eee;
+             border: 1px solid #555; border-radius: 10px; padding: 10px 16px; font-size: 13px; max-width: 440px;
+             white-space: pre-line; z-index: 50; opacity: 0; pointer-events: none; transition: opacity .3s; }
+    .toast.on { opacity: 1; }
+    .cam-modal { position: fixed; inset: 0; background: #000c; display: none; align-items: center; justify-content: center; z-index: 60; flex-direction: column; gap: 12px; }
+    .cam-modal.on { display: flex; }
+    .cam-modal video { max-width: 90vw; max-height: 70vh; border-radius: 12px; transform: scaleX(-1); }
+    .cam-modal button { background: #2979ff; color: #fff; border: 0; border-radius: 10px; padding: 10px 20px; font-size: 15px; cursor: pointer; }
+    .cam-modal button.sub { background: #444; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
       background-color: #1a1a1e;
@@ -154,6 +187,7 @@
       flex-direction: column;
       gap: 12px;
     }
+    .chat-bubble:empty { display: none; }
     .chat-bubble {
       background: #33333a;
       padding: 12px 16px;
@@ -231,17 +265,41 @@
 <body>
 
 <div class="app-container">
+  <div class="top-bar">
+    <div class="progress-row" id="progressRow">
+      <span class="prog" id="pLook" title=""><span>👤 見た目</span><span class="pbar"><div></div></span></span>
+      <span class="prog" id="pVoice" title=""><span>🎙️ 声</span><span class="pbar"><div></div></span></span>
+      <span class="prog" id="pPersona" title=""><span>💭 人柄</span><span class="pbar"><div></div></span></span>
+      <button class="top-btn icon" id="undoBtn" onclick="undoPersona()" title="人柄を1つ前に戻す（直し・資料・答えを取り消す）">↶</button>
+    </div>
+    <div class="top-right">
+      <button class="top-btn" onclick="toggleDrop('saveMenu')">💾 保存</button>
+      <button class="top-btn icon" onclick="toggleDrop('moreMenu')" title="準備・設定">☰</button>
+    </div>
+    <div class="drop" id="saveMenu">
+      <div class="note">✓ 顔・声・人柄・会話の記憶は、このアプリに自動で保存されています</div>
+      <hr>
+      <a href="/static/avatar.html">📦 ファイルに書き出す・読み込む<small>別の PC で同じアバターを使うとき</small></a>
+    </div>
+    <div class="drop" id="moreMenu">
+      <div class="sec">話している人</div>
+      <div class="row">🧑 <select id="speakerSelect" onchange="saveSpeaker(this.value)"></select></div>
+      <div class="sec">準備・設定</div>
+      <a href="/static/prep.html">🎬 声と顔の準備<small>動画1本から声を学習して顔を作る</small></a>
+      <a href="/static/persona.html">⚙️ 人格・家族の設定<small>質問票の答え・家族の登録</small></a>
+      <label for="avatarInput">📷 写真1枚から顔を作り直す<small>20〜30分かかります</small></label>
+      <div class="row">🎙️ 声 <select id="voiceSelect" title="声の切り替え" onchange="selectVoice(this.value)"></select></div>
+      <hr>
+      <div class="row" style="font-size:11px;color:#888"><span id="colabStatusText">🌐 Colab: 接続確認中...</span>
+        <button class="colab-edit-btn" onclick="editColabUrl()" title="Colab URLを手動で変更">✏️ URL変更</button></div>
+    </div>
+  </div>
   <div class="avatar-viewport">
     <div class="status-badge">
       <div id="statusDot" class="status-dot"></div>
       <span id="statusText">待機中</span>
     </div>
-    <div class="avatar-actions">
-      <label for="avatarInput" class="avatar-change-btn" title="新しい顔写真に変更">
-        📷 写真を変更
-      </label>
-      <input type="file" id="avatarInput" accept="image/*" style="display: none;" onchange="uploadAvatar(this)">
-    </div>
+    <input type="file" id="avatarInput" accept="image/*" style="display: none;" onchange="uploadAvatar(this)">
     <video id="idleVideo" class="avatar-video" autoplay loop muted playsinline></video>
     <video id="talkVideo" class="avatar-video talk-video" playsinline></video>
     <video id="talkVideo2" class="avatar-video talk-video" playsinline></video>
@@ -249,49 +307,35 @@
 
 
   <div class="control-panel">
-    <div class="progress-row" id="progressRow">
-      <span class="prog" id="pLook" title=""><span>👤 見た目</span><span class="pbar"><div></div></span></span>
-      <span class="prog" id="pVoice" title=""><span>🎙️ 声</span><span class="pbar"><div></div></span></span>
-      <span class="prog" id="pPersona" title=""><span>💭 人柄</span><span class="pbar"><div></div></span></span>
-      <button class="colab-edit-btn" id="undoBtn" onclick="undoPersona()" title="人柄を1つ前に戻す（直し・資料・答えを取り消す）">↶ 戻す</button>
-    </div>
-    <div id="subtitle" class="chat-bubble">「話しかけてみてください（マイクまたは入力）」</div>
+    <div id="subtitle" class="chat-bubble"></div>
     <div class="interview-bar" id="interviewBar">
       <span id="interviewInfo">🗣 インタビュー中</span>
       <button onclick="skipQuestion()">この質問はとばす</button>
       <button onclick="endInterview()">終える</button>
     </div>
     
-    <div class="colab-status-row">
-      <span>🧑 話している人:
-        <select id="speakerSelect" class="colab-edit-btn" onchange="saveSpeaker(this.value)"></select>
-      </span>
-      <a href="/static/prep.html" class="colab-edit-btn" style="text-decoration:none">🎬 声と顔の準備</a>
-      <a href="/static/avatar.html" class="colab-edit-btn" style="text-decoration:none">📦 保存と読み込み</a>
-      <a href="/static/persona.html" class="colab-edit-btn" style="text-decoration:none">⚙️ 人格・家族の設定</a>
-    </div>
-    <div class="input-row">
+    <div class="input-row" id="inputRow">
       <div class="plus-wrap">
-        <button id="plusBtn" class="icon-btn mic-btn" title="資料・写真を入れる／話し方を直す" onclick="togglePlus()">＋</button>
+        <button id="plusBtn" class="icon-btn mic-btn" title="写真・カメラ・ファイルを入れる" onclick="togglePlus()">＋</button>
         <div class="plus-menu" id="plusMenu">
-          <button onclick="pickMaterial('.txt,.md,.pdf')">📄 資料を入れる<small>手紙・メモ・日記・自分史（文章・PDF）</small></button>
-          <button onclick="pickMaterial('image/*')">🖼️ 思い出の写真を入れる<small>写っているものと説明から人柄に足す</small></button>
+          <button onclick="pickMaterial('image/*')">🖼️ 写真<small>思い出の写真（説明を付けると人柄に足す）</small></button>
+          <button onclick="openCamera()">📷 カメラ<small>その場で撮って入れる</small></button>
+          <button onclick="pickMaterial('.txt,.md,.pdf')">📄 ファイル<small>手紙・メモ・日記・自分史（文章・PDF）</small></button>
           <button onclick="adjustPersona()">✏️ 話し方・性格を直す<small>例: もっとくだけた話し方に</small></button>
         </div>
         <input type="file" id="materialInput" style="display:none" onchange="sendMaterial(this)">
       </div>
-      <button id="micBtn" class="icon-btn mic-btn" title="マイクで話す" onclick="toggleRecognition()">🎤</button>
-      <textarea id="textInput" placeholder="メッセージを入力またはマイクで発話..."></textarea>
-      <button id="sendBtn" class="send-btn" onclick="sendMessage()">送信</button>
+      <textarea id="textInput" placeholder="話しかける..."></textarea>
+      <button id="micBtn" class="icon-btn mic-btn reveal" title="マイクで話す" onclick="toggleRecognition()">🎤</button>
+      <button id="sendBtn" class="send-btn reveal" onclick="sendMessage()">送信</button>
       <button id="interviewBtn" class="interview-btn" title="インタビュー: AI が質問して、答えから人柄を育てる" onclick="toggleInterview()">🗣</button>
     </div>
-
-    <div class="colab-status-row">
-      <span id="colabStatusText">🌐 Colab: 接続確認中...</span>
-      <select id="voiceSelect" class="colab-edit-btn" title="声の切り替え" onchange="selectVoice(this.value)"></select>
-      <button class="colab-edit-btn" onclick="editColabUrl()" title="Colab URLを手動で変更">✏️ URL変更</button>
-    </div>
   </div>
+</div>
+<div class="toast" id="toast"></div>
+<div class="cam-modal" id="camModal">
+  <video id="camVideo" autoplay playsinline muted></video>
+  <div style="display:flex;gap:10px"><button onclick="snapCamera()">📸 撮る</button><button class="sub" onclick="closeCamera()">やめる</button></div>
 </div>
 
 <script>
@@ -383,6 +427,7 @@
       finalTranscript = "";
       micBtn.classList.add("active");
       micBtn.innerText = "⏹️";
+      updateTyping();
       statusDot.className = "status-dot listening";
       statusText.innerText = "聞いています...";
     };
@@ -428,6 +473,7 @@
     isListening = false;
     micBtn.classList.remove("active");
     micBtn.innerText = "🎤";
+    updateTyping();
     if (statusText.innerText === "聞いています...") {
       statusDot.className = "status-dot";
       statusText.innerText = "待機中";
@@ -631,6 +677,7 @@
     sendBtn.disabled = disabled;
     micBtn.disabled = disabled;
     textInput.disabled = disabled;
+    updateTyping();
   }
 
   // ====================================================
@@ -648,7 +695,7 @@
     setControlsDisabled(true);
     ensureAudioCtx();  // 声を流す準備（ブラウザはクリック・キー操作の中でしか音を出せない）
     textInput.value = "";
-    subtitle.innerText = `あなた: ${text}`;
+    subtitle.innerText = "";
     statusDot.className = "status-dot thinking";
     statusText.innerText = "🤔 考え中...";
 
@@ -686,7 +733,7 @@
           replyEmotion = ev.emotion || "normal";
         }
         replyText += ev.text;
-        subtitle.innerText = `AI: ${replyText}`;
+        subtitle.innerText = replyText;
         if (ev.audio || schedMode) {
           enqueueVoicedSegment(ev.video, ev.audio);
         } else {
@@ -756,7 +803,7 @@
     setControlsDisabled(true);
     statusDot.className = "status-dot thinking";
     statusText.innerText = "アバター生成中...";
-    subtitle.innerText = "💡 新しい写真からループ動画とキャッシュを生成中（感情ごとの表情も作るため20〜30分ほどかかります）...";
+    notice("💡 新しい写真から顔を作っています（表情も作るため20〜30分かかります）", 0);
 
     try {
       const response = await fetch("/upload_avatar", {
@@ -780,14 +827,14 @@
         .then(d => { if (d.status === "success") setupEmotionIdle(d.emotion_video_urls || {}); })
         .catch(() => {});
 
-      subtitle.innerText = "✨ 新しいアバターへの切り替えが完了しました！話しかけてみてください。";
+      notice("✨ 新しい顔に切り替えました。話しかけてみてください");
       statusDot.className = "status-dot";
       statusText.innerText = "待機中";
 
     } catch (err) {
       console.error(err);
       alert(`アバター変更エラー: ${err.message}`);
-      subtitle.innerText = `エラー: ${err.message}`;
+      notice(`⚠️ ${err.message}`);
       statusDot.className = "status-dot";
       statusText.innerText = "待機中";
     } finally {
@@ -835,32 +882,32 @@
     if (note === null) return;
     const fd = new FormData(), w = who();
     fd.append("file", f); fd.append("note", note); fd.append("respondent", w.respondent); fd.append("relation", w.relation);
-    subtitle.innerText = `📄 「${f.name}」を読んでいます...`;
+    notice(`📄 「${f.name}」を読んでいます...`, 0);
     try {
       const r = await fetch("/api/persona/material", { method: "POST", body: fd });
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || "読めませんでした");
-      subtitle.innerText = "💭 人柄に足しました:\n" + d.added.map(x => "・" + x).join("\n");
-    } catch (e) { subtitle.innerText = "⚠️ " + e.message; }
+      notice("💭 人柄に足しました:\n" + d.added.map(x => "・" + x).join("\n"), 8000);
+    } catch (e) { notice("⚠️ " + e.message); }
     loadProgress();
   }
   async function adjustPersona() {
     document.getElementById("plusMenu").classList.remove("open");
     const text = prompt("どう直しますか？（例: もっとくだけた話し方に／怒るときは静かに怒る）", "");
     if (!text || !text.trim()) return;
-    subtitle.innerText = "✏️ 人柄を直しています...";
+    notice("✏️ 人柄を直しています...", 0);
     try {
       const r = await fetch("/api/persona/adjust", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text, ...who() }) });
       if (!r.ok) throw new Error((await r.json()).detail || "直せませんでした");
-      subtitle.innerText = `✏️ 「${text}」を人柄に入れました。話しかけて確かめてください（違ったら ↶ で戻せます）`;
-    } catch (e) { subtitle.innerText = "⚠️ " + e.message; }
+      notice(`✏️ 「${text}」を人柄に入れました。話しかけて確かめてください（違ったら ↶ で戻せます）`, 6000);
+    } catch (e) { notice("⚠️ " + e.message); }
     loadProgress();
   }
   async function undoPersona() {
     if (!confirm("人柄を1つ前の版に戻しますか？")) return;
     const r = await fetch("/api/persona/undo", { method: "POST" });
-    subtitle.innerText = r.ok ? "↶ 人柄を1つ前に戻しました" : "⚠️ " + ((await r.json()).detail || "戻せませんでした");
+    notice(r.ok ? "↶ 人柄を1つ前に戻しました" : "⚠️ " + ((await r.json()).detail || "戻せませんでした"));
     loadProgress();
   }
 
@@ -872,21 +919,24 @@
     document.getElementById("interviewBtn").classList.add("active");
     document.getElementById("interviewBar").classList.add("on");
     textInput.placeholder = "答えを入力、またはマイクで話してください";
+    updateTyping();
     await nextQuestions();
   }
   async function nextQuestions() {
-    subtitle.innerText = "🗣 質問を考えています...";
+    notice("🗣 質問を考えています...", 0);
     try {
       const r = await fetch("/api/persona/followups", { method: "POST" });
       interview.qs = (await r.json()).questions || []; interview.i = 0;
     } catch (e) { interview.qs = []; }
-    if (!interview.qs.length) { subtitle.innerText = "⚠️ 質問を作れませんでした"; endInterview(); return; }
+    if (!interview.qs.length) { notice("⚠️ 質問を作れませんでした"); endInterview(); return; }
+    hideNotice();
     showQuestion();
   }
   function showQuestion() {
     const q = interview.qs[interview.i];
     document.getElementById("interviewInfo").innerText = `🗣 インタビュー中（答えた数 ${interview.n}）`;
-    subtitle.innerText = `🗣 ${q.q}` + (q.why ? `\n（ねらい: ${q.why}）` : "");
+    subtitle.innerText = `🗣 ${q.q}`;
+    if (q.why) subtitle.title = `ねらい: ${q.why}`;
   }
   function answerQuestion(text) {
     const q = interview.qs[interview.i], w = who();
@@ -906,11 +956,72 @@
     interview.on = false;
     document.getElementById("interviewBtn").classList.remove("active");
     document.getElementById("interviewBar").classList.remove("on");
-    textInput.placeholder = "メッセージを入力またはマイクで発話...";
-    subtitle.innerText = interview.n ? `🗣 ${interview.n} 個の答えを人柄に足しています...` : "「話しかけてみてください（マイクまたは入力）」";
+    textInput.placeholder = "話しかける...";
+    subtitle.innerText = ""; subtitle.title = "";
+    updateTyping();
+    if (interview.n) notice(`🗣 ${interview.n} 個の答えを人柄に足しています...`, 0);
     await interview.saving;
-    if (interview.n) subtitle.innerText = `🗣 ${interview.n} 個の答えを人柄に足しました。話しかけて確かめてください`;
+    if (interview.n) notice(`🗣 ${interview.n} 個の答えを人柄に足しました。話しかけて確かめてください`, 6000);
     loadProgress();
+  }
+
+
+  // ====================================================
+  // 上の帯のメニュー・お知らせ・入力欄のボタン・カメラ（2026-12-13 企画書の並び）
+  // ====================================================
+  function toggleDrop(id) {
+    for (const m of document.querySelectorAll(".drop")) if (m.id !== id) m.classList.remove("open");
+    document.getElementById(id).classList.toggle("open");
+  }
+  document.addEventListener("click", e => {
+    if (!e.target.closest(".drop") && !e.target.closest(".top-right")) document.querySelectorAll(".drop").forEach(m => m.classList.remove("open"));
+  });
+  let noticeTimer = null;
+  function notice(msg, ms = 4000) {
+    const t = document.getElementById("toast");
+    t.innerText = msg; t.classList.add("on");
+    clearTimeout(noticeTimer);
+    if (ms) noticeTimer = setTimeout(hideNotice, ms);
+  }
+  function hideNotice() { document.getElementById("toast").classList.remove("on"); }
+
+  // 🎤 と 送信 は、入力欄を使っているときだけ出す（文字がある・聞いている・インタビュー中は出したまま）
+  const inputRow = document.getElementById("inputRow");
+  function updateTyping() {
+    const on = [textInput, micBtn, sendBtn].includes(document.activeElement)
+      || textInput.value.trim() !== "" || isListening || interview.on;
+    inputRow.classList.toggle("typing", on);
+  }
+  textInput.addEventListener("focus", updateTyping);
+  textInput.addEventListener("input", updateTyping);
+  textInput.addEventListener("blur", () => setTimeout(updateTyping, 200));
+  // ボタンを押しても入力欄から外れないように（押した瞬間にボタンが消えないように）
+  [micBtn, sendBtn].forEach(b => b.addEventListener("mousedown", e => e.preventDefault()));
+
+  // ＋ → カメラ: その場で撮って、写真と同じように入れる
+  let camStream = null;
+  async function openCamera() {
+    document.getElementById("plusMenu").classList.remove("open");
+    try {
+      camStream = await navigator.mediaDevices.getUserMedia({ video: true });
+    } catch (e) { notice("⚠️ カメラを使えませんでした: " + e.message); return; }
+    document.getElementById("camVideo").srcObject = camStream;
+    document.getElementById("camModal").classList.add("on");
+  }
+  function closeCamera() {
+    if (camStream) camStream.getTracks().forEach(t => t.stop());
+    camStream = null;
+    document.getElementById("camModal").classList.remove("on");
+  }
+  function snapCamera() {
+    const v = document.getElementById("camVideo"), c = document.createElement("canvas");
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext("2d").drawImage(v, 0, 0);
+    closeCamera();
+    c.toBlob(b => {
+      if (!b) { notice("⚠️ 撮れませんでした"); return; }
+      sendMaterial({ files: [new File([b], `camera_${Date.now()}.jpg`, { type: "image/jpeg" })] });
+    }, "image/jpeg", 0.92);
   }
 
   // Colab URL の自動監視と手動変更
@@ -946,7 +1057,7 @@
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ voice })
       });
       if (!res.ok) throw new Error((await res.json()).detail || "切り替えに失敗しました");
-      subtitle.innerText = `🎙️ 声を ${voice === "mao" ? "まお" : voice} に切り替えました`;
+      notice(`🎙️ 声を ${voice === "mao" ? "まお" : voice} に切り替えました`);
     } catch (e) {
       alert(e.message);
       loadVoices();
