@@ -5,337 +5,260 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI アバター対話</title>
   <style>
+    /* 2026-12-13 Gemini のアプリ（スマホ版・暗い画面）と同じ作り。ロゴ・名前は使わず、形と動きだけ合わせる */
+    :root {
+      --bg: #131314; --surface: #1e1f20; --surface2: #282a2c; --surface3: #333537;
+      --text: #e3e3e3; --text2: #c4c7c5; --text3: #8e918f; --accent: #a8c7fa; --danger: #f2b8b5; --danger-bg: #8c1d18;
+    }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    /* 2026-12-13 企画書の並び: 上の帯（進み具合・戻す｜保存・その他）、字幕、下の入力（＋・入力欄・インタビュー） */
-    .top-bar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; background: #202025; position: relative; }
-    .top-bar .progress-row { flex: 1; gap: 10px; }
-    .top-bar .prog .pbar { width: 36px; }
-    .top-bar .prog { gap: 4px; font-size: 11px; }
-    .top-right { display: flex; gap: 6px; align-items: center; }
-    .top-btn { background: #33333a; color: #fff; border: 1px solid #444; border-radius: 16px; padding: 6px 12px;
-               font-size: 13px; cursor: pointer; white-space: nowrap; }
-    .top-btn:hover { background: #3f3f48; }
-    .top-btn.icon { padding: 6px 10px; }
-    .drop { position: absolute; top: 48px; right: 10px; background: #2f2f36; border: 1px solid #444; border-radius: 12px;
-            padding: 8px; display: none; flex-direction: column; gap: 2px; min-width: 260px; z-index: 30; box-shadow: 0 6px 20px #0008; }
-    .drop.open { display: flex; }
-    .drop a, .drop button, .drop label { background: transparent; border: 0; color: #eee; text-align: left; padding: 9px 10px;
-            font-size: 14px; border-radius: 8px; cursor: pointer; text-decoration: none; display: block; }
-    .drop a:hover, .drop button:hover, .drop label:hover { background: #3c3c46; }
-    .drop small { display: block; color: #999; font-size: 11px; margin-top: 2px; }
-    .drop .sec { color: #888; font-size: 11px; padding: 8px 10px 2px; }
-    .drop .row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 13px; color: #ccc; }
-    .drop select { background: #1e1e24; color: #eee; border: 1px solid #444; border-radius: 6px; padding: 4px; flex: 1; font-size: 13px; }
-    .drop hr { border: 0; border-top: 1px solid #444; margin: 4px 0; }
-    .drop .note { color: #8fd18f; font-size: 12px; padding: 6px 10px; }
-    .reveal { display: none !important; }
-    .input-row.typing .reveal { display: flex !important; align-items: center; justify-content: center; }
-    .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #33333a; color: #eee;
-             border: 1px solid #555; border-radius: 10px; padding: 10px 16px; font-size: 13px; max-width: 440px;
-             white-space: pre-line; z-index: 50; opacity: 0; pointer-events: none; transition: opacity .3s; }
-    .toast.on { opacity: 1; }
-    .cam-modal { position: fixed; inset: 0; background: #000c; display: none; align-items: center; justify-content: center; z-index: 60; flex-direction: column; gap: 12px; }
-    .cam-modal.on { display: flex; }
-    .cam-modal video { max-width: 90vw; max-height: 70vh; border-radius: 12px; transform: scaleX(-1); }
-    .cam-modal button { background: #2979ff; color: #fff; border: 0; border-radius: 10px; padding: 10px 20px; font-size: 15px; cursor: pointer; }
-    .cam-modal button.sub { background: #444; }
+    html, body { height: 100%; }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      background-color: #1a1a1e;
-      color: #ffffff;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      min-height: 100vh;
-      padding: 20px;
+      font-family: "Google Sans", "Noto Sans JP", "Hiragino Sans", "Yu Gothic UI", "Segoe UI", sans-serif;
+      background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased;
     }
-    .app-container {
-      background: #26262b;
-      width: 100%;
-      max-width: 480px;
-      border-radius: 20px;
-      overflow: hidden;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-      display: flex;
-      flex-direction: column;
-    }
-    .avatar-viewport {
-      position: relative;
-      width: 100%;
-      aspect-ratio: 1 / 1;
-      background-color: #000;
-      overflow: hidden;
-    }
-    .avatar-video {
-      position: absolute;
-      top: 0;
-      left: 0;
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-      transition: opacity 0.3s ease;
-    }
+    button { font-family: inherit; }
+    .app { height: 100dvh; max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; }
+
+    /* 上の帯: ≡・題 ｜ 戻す・保存 */
+    .top-bar { display: flex; align-items: center; gap: 4px; padding: 8px 8px; min-height: 64px; flex: none; }
+    .icon-btn { width: 48px; height: 48px; border-radius: 50%; border: 0; background: transparent; color: var(--text2);
+                display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex: none; transition: background .15s; }
+    .icon-btn:hover { background: rgba(227,227,227,.08); }
+    .icon-btn:disabled { opacity: .38; cursor: default; background: transparent; }
+    .icon-btn svg { width: 24px; height: 24px; fill: currentColor; }
+    .title { flex: 1; display: flex; flex-direction: column; justify-content: center; padding-left: 4px; min-width: 0; }
+    .title .name { font-size: 20px; color: var(--text); line-height: 1.2; }
+    .progress-row { display: flex; gap: 10px; margin-top: 4px; }
+    .prog { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text3); }
+    .prog .pbar { width: 28px; height: 3px; background: var(--surface3); border-radius: 2px; overflow: hidden; }
+    .prog .pbar div { height: 100%; background: var(--accent); width: 0; transition: width .6s; }
+    .pill-btn { height: 36px; padding: 0 16px; border-radius: 18px; border: 0; background: var(--surface2); color: var(--text);
+                font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; flex: none; margin-right: 4px; }
+    .pill-btn:hover { background: var(--surface3); }
+    .pill-btn svg { width: 18px; height: 18px; fill: currentColor; }
+
+    /* 真ん中: アバターと字幕 */
+    .stage { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 0 16px; gap: 20px; }
+    .avatar-viewport { position: relative; width: min(100%, 52vh); aspect-ratio: 1 / 1; border-radius: 28px; overflow: hidden; background: #000; flex: none; }
+    .avatar-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: opacity 0.3s ease; }
     #idleVideo { z-index: 1; opacity: 1; }
     /* 感情ごとの待機動画（通常の待機動画とコマ位置を揃えて裏で再生）。
        返事の後は感情の顔のまま少し置き、1.5秒かけて通常の顔へ戻す（急に戻ると不気味に見える） */
     .emo-idle { z-index: 1; opacity: 0; transition: opacity 1.5s ease; }
     .emo-idle.active { opacity: 1; transition: opacity 0.1s linear; }
-    .talk-video {
-      z-index: 2;
-      opacity: 0;
-      pointer-events: none;
-      transition: opacity 0.2s ease;
-    }
-    .talk-video.active {
-      opacity: 1;
-      pointer-events: auto;
-    }
+    .talk-video { z-index: 2; opacity: 0; pointer-events: none; transition: opacity 0.2s ease; }
+    .talk-video.active { opacity: 1; pointer-events: auto; }
     /* 区間の切り替え時は新しい動画を手前に重ねる（2枚の video を交互に使う） */
     .talk-video.front { z-index: 3; }
-
-
-
-
-    .status-badge {
-      position: absolute;
-      top: 15px;
-      left: 15px;
-      z-index: 10;
-      background: rgba(0, 0, 0, 0.6);
-      backdrop-filter: blur(8px);
-      padding: 6px 14px;
-      border-radius: 20px;
-      font-size: 12px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .status-dot { width: 8px; height: 8px; border-radius: 50%; background-color: #00e676; }
-    .status-dot.listening { background-color: #ff1744; animation: pulse 0.8s infinite alternate; }
-    .status-dot.thinking { background-color: #ffab00; animation: pulse 1s infinite alternate; }
-    .status-dot.talking { background-color: #2979ff; }
+    /* 状態は待機中のときは出さない（考え中・お話し中だけ） */
+    .status-badge { position: absolute; top: 12px; left: 12px; z-index: 10; background: rgba(19,19,20,.7); backdrop-filter: blur(8px);
+                    padding: 6px 12px; border-radius: 16px; font-size: 12px; color: var(--text2); display: flex; align-items: center; gap: 8px; }
+    .status-badge.idle { display: none; }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; background-color: #6dd58c; }
+    .status-dot.listening { background-color: #f2b8b5; animation: pulse 0.8s infinite alternate; }
+    .status-dot.thinking { background-color: #fdd663; animation: pulse 1s infinite alternate; }
+    .status-dot.talking { background-color: var(--accent); }
     @keyframes pulse { from { opacity: 0.3; } to { opacity: 1; } }
-
-    .avatar-actions {
-      position: absolute;
-      top: 15px;
-      right: 15px;
-      z-index: 10;
-    }
-    .avatar-change-btn {
-      background: rgba(0, 0, 0, 0.6);
-      backdrop-filter: blur(8px);
-      padding: 6px 12px;
-      border-radius: 20px;
-      font-size: 12px;
-      color: #ffffff;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      transition: all 0.2s ease;
-      border: 1px solid rgba(255, 255, 255, 0.2);
-    }
-    .avatar-change-btn:hover {
-      background: rgba(41, 121, 255, 0.8);
-      border-color: #2979ff;
-    }
-
-    .colab-status-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 0 4px;
-      font-size: 11px;
-      color: #888;
-    }
-    .colab-edit-btn {
-      background: transparent;
-      border: none;
-      color: #888;
-      cursor: pointer;
-      font-size: 11px;
-      padding: 2px 6px;
-      border-radius: 4px;
-    }
-    .colab-edit-btn:hover { color: #fff; background: #333; }
-
-    /* 見た目・声・人柄の進み具合（2026-12-13） */
-    .progress-row { display: flex; gap: 12px; align-items: center; font-size: 12px; color: #aaa; flex-wrap: wrap; }
-    .prog { display: flex; align-items: center; gap: 6px; }
-    .plus-wrap, #micBtn, #plusBtn { flex: none; }
-    .prog .pbar { width: 64px; height: 6px; background: #1e1e24; border-radius: 3px; overflow: hidden; }
-    .prog .pbar div { height: 100%; background: #3fb950; width: 0; transition: width .6s; }
-    .plus-wrap { position: relative; }
-    .plus-menu { position: absolute; bottom: 56px; left: 0; background: #2f2f36; border: 1px solid #444; border-radius: 12px;
-                 padding: 6px; display: none; flex-direction: column; min-width: 230px; z-index: 20; box-shadow: 0 6px 20px #0008; }
-    .plus-menu.open { display: flex; }
-    .plus-menu button { background: transparent; border: 0; color: #eee; text-align: left; padding: 10px 12px; font-size: 14px;
-                        border-radius: 8px; cursor: pointer; }
-    .plus-menu button:hover { background: #3c3c46; }
-    .plus-menu small { display: block; color: #999; font-size: 11px; margin-top: 2px; }
-    .interview-btn { background: #3a3a44; color: #fff; font-size: 20px; width: 48px; height: 48px; flex: none;
-                     border-radius: 50%; border: none; cursor: pointer; }
-    .interview-btn.active { background: #ff9100; color: #111; }
-    .interview-bar { display: none; gap: 8px; align-items: center; font-size: 13px; color: #ffcc80; }
-    .interview-bar.on { display: flex; }
-    .interview-bar button { background: transparent; border: 1px solid #555; color: #ddd; border-radius: 8px; padding: 4px 10px;
-                            font-size: 12px; cursor: pointer; }
-    .control-panel {
-      padding: 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-    }
+    .chat-bubble { width: 100%; max-width: 600px; font-size: 16px; line-height: 1.6; color: var(--text); text-align: center;
+                   word-break: break-word; white-space: pre-line; max-height: 22vh; overflow-y: auto; flex: none; }
     .chat-bubble:empty { display: none; }
-    .chat-bubble {
-      background: #33333a;
-      padding: 12px 16px;
-      border-radius: 12px;
-      font-size: 14px;
-      line-height: 1.5;
-      min-height: 48px;
-      color: #e0e0e0;
-      word-break: break-word;
-    }
-    .input-row {
-      display: flex;
-      gap: 8px;
-      align-items: center;
-    }
-    textarea {
-      flex: 1;
-      height: 48px;
-      background: #1e1e24;
-      border: 1px solid #444;
-      border-radius: 12px;
-      padding: 12px 14px;
-      color: #fff;
-      font-size: 14px;
-      resize: none;
-      outline: none;
-    }
-    textarea:focus { border-color: #2979ff; }
 
-    .icon-btn {
-      width: 48px;
-      height: 48px;
-      border-radius: 12px;
-      border: none;
-      font-size: 20px;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      cursor: pointer;
-      transition: all 0.2s;
-    }
-    .send-btn {
-      background: #2979ff;
-      color: white;
-      font-size: 14px;
-      font-weight: bold;
-      padding: 0 16px;
-      width: auto;
-      height: 48px;
-      border-radius: 12px;
-      border: none;
-      cursor: pointer;
-    }
-    .send-btn:hover { background: #2264d1; }
-    .send-btn:disabled, .icon-btn:disabled {
-      background: #444;
-      cursor: not-allowed;
-      opacity: 0.6;
-    }
+    /* 下: 入力箱（＋・入力欄・🎤・ライブ/送信） */
+    .bottom { padding: 8px 12px 16px; flex: none; }
+    .input-row { background: var(--surface); border-radius: 28px; padding: 6px 6px 6px 4px; display: flex; align-items: flex-end; gap: 2px; }
+    textarea { flex: 1; min-height: 48px; max-height: 160px; background: transparent; border: 0; outline: none; resize: none; color: var(--text);
+               font-size: 16px; line-height: 24px; padding: 12px 6px; font-family: inherit; }
+    textarea::placeholder { color: var(--text3); }
+    .live-btn { width: 48px; height: 48px; border-radius: 50%; border: 0; background: var(--surface2); color: var(--text);
+                display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex: none; }
+    .live-btn:hover { background: var(--surface3); }
+    .live-btn svg { width: 24px; height: 24px; fill: currentColor; }
+    .send-btn { width: 48px; height: 48px; border-radius: 50%; border: 0; background: var(--text); color: var(--bg);
+                display: none; align-items: center; justify-content: center; cursor: pointer; flex: none; }
+    .send-btn svg { width: 24px; height: 24px; fill: currentColor; }
+    .send-btn:disabled, .live-btn:disabled { opacity: .38; cursor: default; }
+    /* 文字があるときは ライブ → 送信（Gemini と同じ） */
+    .input-row.typing .send-btn { display: inline-flex; }
+    .input-row.typing .live-btn { display: none; }
+    #micBtn.active { color: #f2b8b5; background: rgba(242,184,181,.12); }
+    .footnote { text-align: center; font-size: 12px; color: var(--text3); padding-top: 8px; }
 
-    .mic-btn { background: #3a3a44; color: #fff; }
-    .mic-btn:hover { background: #4a4a58; }
-    .mic-btn.active {
-      background: #ff1744;
-      color: #fff;
-      animation: micPulse 1.2s infinite;
-    }
-    @keyframes micPulse {
-      0% { box-shadow: 0 0 0 0 rgba(255, 23, 68, 0.7); }
-      70% { box-shadow: 0 0 0 12px rgba(255, 23, 68, 0); }
-      100% { box-shadow: 0 0 0 0 rgba(255, 23, 68, 0); }
-    }
+    /* インタビュー中（Gemini Live と同じく、下に丸いボタンだけ） */
+    .interview-bar { display: none; flex-direction: column; align-items: center; gap: 14px; padding: 4px 0 8px; }
+    .interview-bar.on { display: flex; }
+    .bottom.live .input-row, .bottom.live .footnote { display: none; }
+    #interviewInfo { font-size: 13px; color: var(--text2); }
+    .live-controls { display: flex; gap: 20px; }
+    .round { width: 64px; height: 64px; border-radius: 50%; border: 0; background: var(--surface2); color: var(--text); cursor: pointer;
+             display: inline-flex; align-items: center; justify-content: center; }
+    .round:hover { background: var(--surface3); }
+    .round svg { width: 28px; height: 28px; fill: currentColor; }
+    .round.end { background: var(--danger-bg); color: var(--danger); }
+    .round.on { color: #f2b8b5; background: rgba(242,184,181,.16); }
+    .live-answer { width: 100%; max-width: 600px; background: var(--surface); border-radius: 24px; display: flex; align-items: center; padding: 4px 4px 4px 16px; }
+    .live-answer input { flex: 1; background: transparent; border: 0; outline: none; color: var(--text); font-size: 15px; height: 40px; font-family: inherit; }
+
+    /* ＋: 下から出るシート（カメラ・写真・ファイル） */
+    .scrim { position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 40; display: none; }
+    .scrim.on { display: block; }
+    .plus-menu { position: fixed; left: 50%; bottom: 0; transform: translate(-50%, 100%); width: min(100%, 760px); background: var(--surface);
+                 border-radius: 28px 28px 0 0; padding: 12px 16px 24px; z-index: 41; transition: transform .25s ease; visibility: hidden; }
+    .plus-menu.open { transform: translate(-50%, 0); visibility: visible; }
+    .sheet-handle { width: 32px; height: 4px; border-radius: 2px; background: var(--text3); margin: 0 auto 16px; opacity: .6; }
+    .sheet-tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 8px; }
+    .tile { background: var(--surface2); border: 0; border-radius: 16px; color: var(--text); padding: 16px 8px; cursor: pointer;
+            display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: 14px; }
+    .tile:hover { background: var(--surface3); }
+    .tile svg { width: 28px; height: 28px; fill: currentColor; }
+    .sheet-item { width: 100%; background: transparent; border: 0; color: var(--text); padding: 14px 8px; border-radius: 12px; cursor: pointer;
+                  display: flex; align-items: center; gap: 16px; font-size: 15px; text-align: left; }
+    .sheet-item:hover { background: rgba(227,227,227,.06); }
+    .sheet-item svg { width: 24px; height: 24px; fill: var(--text2); flex: none; }
+    .sheet-item small { display: block; color: var(--text3); font-size: 12px; margin-top: 2px; }
+
+    /* ≡: 左から出るメニュー ／ 保存: 右上の小さなメニュー */
+    .drawer { position: fixed; top: 0; bottom: 0; left: 0; width: min(320px, 86vw); background: var(--surface); z-index: 41;
+              transform: translateX(-100%); transition: transform .25s ease; padding: 16px 12px; overflow-y: auto; border-radius: 0 16px 16px 0;
+              display: flex; flex-direction: column; gap: 2px; visibility: hidden; }
+    .drawer.open { transform: none; visibility: visible; }
+    .drawer .sec { color: var(--text3); font-size: 12px; padding: 16px 16px 6px; }
+    .drawer a, .drawer label, .drawer .item { color: var(--text); text-decoration: none; padding: 12px 16px; border-radius: 24px; font-size: 14px;
+              display: flex; align-items: center; gap: 14px; cursor: pointer; }
+    .drawer a:hover, .drawer label:hover { background: rgba(227,227,227,.06); }
+    .drawer svg { width: 22px; height: 22px; fill: var(--text2); flex: none; }
+    .drawer select { flex: 1; background: var(--surface2); color: var(--text); border: 0; border-radius: 8px; padding: 6px 8px; font-size: 13px; font-family: inherit; }
+    .drawer .foot { margin-top: auto; padding: 12px 16px; font-size: 11px; color: var(--text3); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .colab-edit-btn { background: transparent; border: 0; color: var(--accent); cursor: pointer; font-size: 11px; font-family: inherit; }
+    .menu { position: absolute; top: 60px; right: 12px; background: var(--surface2); border-radius: 16px; padding: 8px 0; min-width: 280px;
+            z-index: 42; display: none; box-shadow: 0 4px 16px rgba(0,0,0,.4); }
+    .menu.open { display: block; }
+    .menu .note { color: var(--text2); font-size: 13px; padding: 10px 16px; display: flex; gap: 10px; align-items: center; }
+    .menu .note svg { width: 20px; height: 20px; fill: #6dd58c; flex: none; }
+    .menu a { display: flex; gap: 14px; align-items: center; padding: 12px 16px; color: var(--text); text-decoration: none; font-size: 14px; }
+    .menu a:hover { background: rgba(227,227,227,.06); }
+    .menu a svg { width: 20px; height: 20px; fill: var(--text2); }
+    .menu small { display: block; color: var(--text3); font-size: 12px; }
+
+    .toast { position: fixed; left: 50%; bottom: 120px; transform: translateX(-50%); background: #e3e3e3; color: #1f1f1f;
+             border-radius: 8px; padding: 12px 16px; font-size: 14px; max-width: min(560px, 92vw); white-space: pre-line;
+             z-index: 50; opacity: 0; pointer-events: none; transition: opacity .25s; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
+    .toast.on { opacity: 1; }
+    .cam-modal { position: fixed; inset: 0; background: #000; display: none; align-items: center; justify-content: center; z-index: 60; flex-direction: column; gap: 20px; }
+    .cam-modal.on { display: flex; }
+    .cam-modal video { max-width: 100vw; max-height: 75vh; border-radius: 16px; transform: scaleX(-1); }
+    .cam-modal .shutter { width: 72px; height: 72px; border-radius: 50%; border: 4px solid #fff; background: transparent; cursor: pointer; }
+    .cam-modal .shutter::after { content: ""; display: block; width: 54px; height: 54px; margin: auto; border-radius: 50%; background: #fff; }
   </style>
 </head>
 <body>
+<svg style="display:none">
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M17 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V7l-4-4zm-5 16a3 3 0 1 1 0-6 3 3 0 0 1 0 6zm3-10H5V5h10v4z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5.3-3a5.3 5.3 0 0 1-10.6 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-1.7z"/></symbol>
+  <symbol id="i-live" viewBox="0 0 24 24"><path d="M7 18h2V6H7v12zm4 4h2V2h-2v20zm-8-8h2v-4H3v4zm12 4h2V6h-2v12zm4-8v4h2v-4h-2z"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><path d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4zM9 2 7.17 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3.17L15 2H9zm3 15a5 5 0 1 1 0-10 5 5 0 0 1 0 10z"/></symbol>
+  <symbol id="i-photo" viewBox="0 0 24 24"><path d="M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2zM8.5 13.5l2.5 3.01L14.5 12l4.5 6H5l3.5-4.5z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></symbol>
+  <symbol id="i-skip" viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></symbol>
+  <symbol id="i-box" viewBox="0 0 24 24"><path d="M20 6h-8l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z"/></symbol>
+  <symbol id="i-movie" viewBox="0 0 24 24"><path d="M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V4h-4z"/></symbol>
+  <symbol id="i-person" viewBox="0 0 24 24"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M19.14 12.94a7.07 7.07 0 0 0 0-1.88l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.49.42l-.36 2.54c-.59.24-1.13.56-1.62.94l-2.39-.96a.5.5 0 0 0-.61.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58a7.07 7.07 0 0 0 0 1.88l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.12.22.39.3.61.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.25.42.49.42h3.84c.25 0 .45-.18.49-.42l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.49 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.6a3.6 3.6 0 1 1 0-7.2 3.6 3.6 0 0 1 0 7.2z"/></symbol>
+  <symbol id="i-voice" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></symbol>
+</svg>
 
-<div class="app-container">
+<div class="app">
   <div class="top-bar">
-    <div class="progress-row" id="progressRow">
-      <span class="prog" id="pLook" title=""><span>👤 見た目</span><span class="pbar"><div></div></span></span>
-      <span class="prog" id="pVoice" title=""><span>🎙️ 声</span><span class="pbar"><div></div></span></span>
-      <span class="prog" id="pPersona" title=""><span>💭 人柄</span><span class="pbar"><div></div></span></span>
-      <button class="top-btn icon" id="undoBtn" onclick="undoPersona()" title="人柄を1つ前に戻す（直し・資料・答えを取り消す）">↶</button>
+    <button class="icon-btn opener" title="メニュー" onclick="toggleDrop('moreMenu')"><svg><use href="#i-menu"/></svg></button>
+    <div class="title">
+      <div class="name" id="avatarName">アバター</div>
+      <div class="progress-row" id="progressRow">
+        <span class="prog" id="pLook" title=""><span>見た目</span><span class="pbar"><div></div></span></span>
+        <span class="prog" id="pVoice" title=""><span>声</span><span class="pbar"><div></div></span></span>
+        <span class="prog" id="pPersona" title=""><span>人柄</span><span class="pbar"><div></div></span></span>
+      </div>
     </div>
-    <div class="top-right">
-      <button class="top-btn" onclick="toggleDrop('saveMenu')">💾 保存</button>
-      <button class="top-btn icon" onclick="toggleDrop('moreMenu')" title="準備・設定">☰</button>
-    </div>
-    <div class="drop" id="saveMenu">
-      <div class="note">✓ 顔・声・人柄・会話の記憶は、このアプリに自動で保存されています</div>
-      <hr>
-      <a href="/static/avatar.html">📦 ファイルに書き出す・読み込む<small>別の PC で同じアバターを使うとき</small></a>
-    </div>
-    <div class="drop" id="moreMenu">
-      <div class="sec">話している人</div>
-      <div class="row">🧑 <select id="speakerSelect" onchange="saveSpeaker(this.value)"></select></div>
-      <div class="sec">準備・設定</div>
-      <a href="/static/prep.html">🎬 声と顔の準備<small>動画1本から声を学習して顔を作る</small></a>
-      <a href="/static/persona.html">⚙️ 人格・家族の設定<small>質問票の答え・家族の登録</small></a>
-      <label for="avatarInput">📷 写真1枚から顔を作り直す<small>20〜30分かかります</small></label>
-      <div class="row">🎙️ 声 <select id="voiceSelect" title="声の切り替え" onchange="selectVoice(this.value)"></select></div>
-      <hr>
-      <div class="row" style="font-size:11px;color:#888"><span id="colabStatusText">🌐 Colab: 接続確認中...</span>
-        <button class="colab-edit-btn" onclick="editColabUrl()" title="Colab URLを手動で変更">✏️ URL変更</button></div>
+    <button class="icon-btn" id="undoBtn" onclick="undoPersona()" title="人柄を1つ前に戻す（直し・資料・答えを取り消す）"><svg><use href="#i-undo"/></svg></button>
+    <button class="pill-btn opener" onclick="toggleDrop('saveMenu')"><svg><use href="#i-save"/></svg>保存</button>
+    <div class="menu" id="saveMenu">
+      <div class="note"><svg><use href="#i-check"/></svg>顔・声・人柄・会話の記憶は、このアプリに自動で保存されています</div>
+      <a href="/static/avatar.html"><svg><use href="#i-box"/></svg><span>ファイルに書き出す・読み込む<small>別の PC で同じアバターを使うとき</small></span></a>
     </div>
   </div>
-  <div class="avatar-viewport">
-    <div class="status-badge">
-      <div id="statusDot" class="status-dot"></div>
-      <span id="statusText">待機中</span>
+
+  <div class="stage">
+    <div class="avatar-viewport">
+      <div class="status-badge idle" id="statusBadge">
+        <div id="statusDot" class="status-dot"></div>
+        <span id="statusText">待機中</span>
+      </div>
+      <input type="file" id="avatarInput" accept="image/*" style="display: none;" onchange="uploadAvatar(this)">
+      <video id="idleVideo" class="avatar-video" autoplay loop muted playsinline></video>
+      <video id="talkVideo" class="avatar-video talk-video" playsinline></video>
+      <video id="talkVideo2" class="avatar-video talk-video" playsinline></video>
     </div>
-    <input type="file" id="avatarInput" accept="image/*" style="display: none;" onchange="uploadAvatar(this)">
-    <video id="idleVideo" class="avatar-video" autoplay loop muted playsinline></video>
-    <video id="talkVideo" class="avatar-video talk-video" playsinline></video>
-    <video id="talkVideo2" class="avatar-video talk-video" playsinline></video>
-  </div>
-
-
-  <div class="control-panel">
     <div id="subtitle" class="chat-bubble"></div>
+  </div>
+
+  <div class="bottom" id="bottom">
     <div class="interview-bar" id="interviewBar">
-      <span id="interviewInfo">🗣 インタビュー中</span>
-      <button onclick="skipQuestion()">この質問はとばす</button>
-      <button onclick="endInterview()">終える</button>
+      <span id="interviewInfo">インタビュー中</span>
+      <div class="live-answer"><input id="liveAnswer" placeholder="答えを入力（またはマイクで話す）" onkeydown="if(event.key==='Enter'&&!event.isComposing){event.preventDefault();sendLiveAnswer()}">
+        <button class="icon-btn" title="送る" onclick="sendLiveAnswer()"><svg><use href="#i-send"/></svg></button></div>
+      <div class="live-controls">
+        <button class="round" title="この質問はとばす" onclick="skipQuestion()"><svg><use href="#i-skip"/></svg></button>
+        <button class="round" id="liveMic" title="マイクで答える" onclick="toggleRecognition()"><svg><use href="#i-mic"/></svg></button>
+        <button class="round end" title="終える" onclick="endInterview()"><svg><use href="#i-close"/></svg></button>
+      </div>
     </div>
-    
     <div class="input-row" id="inputRow">
       <div class="plus-wrap">
-        <button id="plusBtn" class="icon-btn mic-btn" title="写真・カメラ・ファイルを入れる" onclick="togglePlus()">＋</button>
+        <button id="plusBtn" class="icon-btn" title="カメラ・写真・ファイル" onclick="togglePlus()"><svg><use href="#i-plus"/></svg></button>
         <div class="plus-menu" id="plusMenu">
-          <button onclick="pickMaterial('image/*')">🖼️ 写真<small>思い出の写真（説明を付けると人柄に足す）</small></button>
-          <button onclick="openCamera()">📷 カメラ<small>その場で撮って入れる</small></button>
-          <button onclick="pickMaterial('.txt,.md,.pdf')">📄 ファイル<small>手紙・メモ・日記・自分史（文章・PDF）</small></button>
-          <button onclick="adjustPersona()">✏️ 話し方・性格を直す<small>例: もっとくだけた話し方に</small></button>
+          <div class="sheet-handle"></div>
+          <div class="sheet-tiles">
+            <button class="tile" onclick="openCamera()"><svg><use href="#i-camera"/></svg>カメラ</button>
+            <button class="tile" onclick="pickMaterial('image/*')"><svg><use href="#i-photo"/></svg>写真</button>
+            <button class="tile" onclick="pickMaterial('.txt,.md,.pdf')"><svg><use href="#i-file"/></svg>ファイル</button>
+          </div>
+          <button class="sheet-item" onclick="adjustPersona()"><svg><use href="#i-edit"/></svg><span>話し方・性格を直す<small>例: もっとくだけた話し方に</small></span></button>
         </div>
         <input type="file" id="materialInput" style="display:none" onchange="sendMaterial(this)">
       </div>
-      <textarea id="textInput" placeholder="話しかける..."></textarea>
-      <button id="micBtn" class="icon-btn mic-btn reveal" title="マイクで話す" onclick="toggleRecognition()">🎤</button>
-      <button id="sendBtn" class="send-btn reveal" onclick="sendMessage()">送信</button>
-      <button id="interviewBtn" class="interview-btn" title="インタビュー: AI が質問して、答えから人柄を育てる" onclick="toggleInterview()">🗣</button>
+      <textarea id="textInput" rows="1" placeholder="話しかける"></textarea>
+      <button id="micBtn" class="icon-btn" title="マイクで話す" onclick="toggleRecognition()"><svg><use href="#i-mic"/></svg></button>
+      <button id="interviewBtn" class="live-btn" title="インタビュー: AI が質問して、答えから人柄を育てる" onclick="toggleInterview()"><svg><use href="#i-live"/></svg></button>
+      <button id="sendBtn" class="send-btn" title="送信" onclick="sendMessage()"><svg><use href="#i-send"/></svg></button>
     </div>
   </div>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<div class="drawer" id="moreMenu">
+  <div class="sec">話している人</div>
+  <div class="item"><svg><use href="#i-person"/></svg><select id="speakerSelect" onchange="saveSpeaker(this.value)"></select></div>
+  <div class="sec">準備・設定</div>
+  <a href="/static/prep.html"><svg><use href="#i-movie"/></svg>声と顔の準備（動画1本から）</a>
+  <a href="/static/persona.html"><svg><use href="#i-gear"/></svg>人格・家族の設定</a>
+  <label for="avatarInput"><svg><use href="#i-photo"/></svg>写真1枚から顔を作り直す</label>
+  <div class="item"><svg><use href="#i-voice"/></svg><select id="voiceSelect" title="声の切り替え" onchange="selectVoice(this.value)"></select></div>
+  <div class="foot"><span id="colabStatusText">Colab: 接続確認中...</span>
+    <button class="colab-edit-btn" onclick="editColabUrl()" title="Colab URLを手動で変更">URL変更</button></div>
 </div>
 <div class="toast" id="toast"></div>
 <div class="cam-modal" id="camModal">
   <video id="camVideo" autoplay playsinline muted></video>
-  <div style="display:flex;gap:10px"><button onclick="snapCamera()">📸 撮る</button><button class="sub" onclick="closeCamera()">やめる</button></div>
+  <div style="display:flex;gap:40px;align-items:center">
+    <button class="round" title="やめる" onclick="closeCamera()"><svg><use href="#i-close"/></svg></button>
+    <button class="shutter" title="撮る" onclick="snapCamera()"></button>
+    <span style="width:64px"></span>
+  </div>
 </div>
 
 <script>
@@ -426,7 +349,7 @@
       isListening = true;
       finalTranscript = "";
       micBtn.classList.add("active");
-      micBtn.innerText = "⏹️";
+      document.getElementById("liveMic").classList.add("on");
       updateTyping();
       statusDot.className = "status-dot listening";
       statusText.innerText = "聞いています...";
@@ -443,6 +366,8 @@
         }
       }
       textInput.value = finalTranscript || interim;
+      if (interview.on) document.getElementById("liveAnswer").value = textInput.value;
+      updateTyping();
     };
 
     recognition.onerror = () => stopRecognition();
@@ -472,7 +397,7 @@
   function stopRecognition() {
     isListening = false;
     micBtn.classList.remove("active");
-    micBtn.innerText = "🎤";
+    document.getElementById("liveMic").classList.remove("on");
     updateTyping();
     if (statusText.innerText === "聞いています...") {
       statusDot.className = "status-dot";
@@ -787,7 +712,7 @@
   }
 
   textInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       sendMessage();
     }
@@ -867,13 +792,16 @@
     const t = sel.options[sel.selectedIndex].text, m = t.match(/^(.*?)(?:（(.*)）)?$/);
     return { respondent: m[1], relation: m[2] || "" };
   }
-  function togglePlus() { document.getElementById("plusMenu").classList.toggle("open"); }
-  document.addEventListener("click", e => { if (!e.target.closest(".plus-wrap")) document.getElementById("plusMenu").classList.remove("open"); });
+  function togglePlus() {
+    const m = document.getElementById("plusMenu"), open = !m.classList.contains("open");
+    closeMenus();
+    if (open) { m.classList.add("open"); scrim.classList.add("on"); }
+  }
 
   function pickMaterial(accept) {
     const inp = document.getElementById("materialInput");
     inp.accept = accept; inp.value = ""; inp.click();
-    document.getElementById("plusMenu").classList.remove("open");
+    closeMenus();
   }
   async function sendMaterial(input) {
     const f = input.files[0];
@@ -892,7 +820,7 @@
     loadProgress();
   }
   async function adjustPersona() {
-    document.getElementById("plusMenu").classList.remove("open");
+    closeMenus();
     const text = prompt("どう直しますか？（例: もっとくだけた話し方に／怒るときは静かに怒る）", "");
     if (!text || !text.trim()) return;
     notice("✏️ 人柄を直しています...", 0);
@@ -918,6 +846,7 @@
     interview.on = true; interview.n = 0;
     document.getElementById("interviewBtn").classList.add("active");
     document.getElementById("interviewBar").classList.add("on");
+    document.getElementById("bottom").classList.add("live");
     textInput.placeholder = "答えを入力、またはマイクで話してください";
     updateTyping();
     await nextQuestions();
@@ -934,13 +863,14 @@
   }
   function showQuestion() {
     const q = interview.qs[interview.i];
-    document.getElementById("interviewInfo").innerText = `🗣 インタビュー中（答えた数 ${interview.n}）`;
-    subtitle.innerText = `🗣 ${q.q}`;
+    document.getElementById("interviewInfo").innerText = `インタビュー中（答えた数 ${interview.n}）`;
+    subtitle.innerText = q.q;
     if (q.why) subtitle.title = `ねらい: ${q.why}`;
   }
   function answerQuestion(text) {
     const q = interview.qs[interview.i], w = who();
     textInput.value = "";
+    document.getElementById("liveAnswer").value = "";
     interview.n++;
     // 人柄の作り直しは裏で順に（次の質問を待たせない）
     interview.saving = interview.saving.then(() => fetch("/api/persona/extra", { method: "POST",
@@ -956,6 +886,8 @@
     interview.on = false;
     document.getElementById("interviewBtn").classList.remove("active");
     document.getElementById("interviewBar").classList.remove("on");
+    document.getElementById("bottom").classList.remove("live");
+    if (isListening && recognition) recognition.stop();
     textInput.placeholder = "話しかける...";
     subtitle.innerText = ""; subtitle.title = "";
     updateTyping();
@@ -969,13 +901,30 @@
   // ====================================================
   // 上の帯のメニュー・お知らせ・入力欄のボタン・カメラ（2026-12-13 企画書の並び）
   // ====================================================
-  function toggleDrop(id) {
-    for (const m of document.querySelectorAll(".drop")) if (m.id !== id) m.classList.remove("open");
-    document.getElementById(id).classList.toggle("open");
+  const scrim = document.getElementById("scrim");
+  function closeMenus() {
+    document.querySelectorAll(".drawer, .menu, .plus-menu").forEach(m => m.classList.remove("open"));
+    scrim.classList.remove("on");
   }
+  function toggleDrop(id) {
+    const m = document.getElementById(id), open = !m.classList.contains("open");
+    closeMenus();
+    if (open) { m.classList.add("open"); if (m.classList.contains("drawer")) scrim.classList.add("on"); }
+  }
+  scrim.addEventListener("click", closeMenus);
   document.addEventListener("click", e => {
-    if (!e.target.closest(".drop") && !e.target.closest(".top-right")) document.querySelectorAll(".drop").forEach(m => m.classList.remove("open"));
+    if (!e.target.closest(".menu") && !e.target.closest(".opener")) document.getElementById("saveMenu").classList.remove("open");
   });
+  // 状態（考え中・お話し中）は、待機中のときは出さない
+  new MutationObserver(() => document.getElementById("statusBadge").classList.toggle("idle", statusText.innerText === "待機中"))
+    .observe(statusText, { childList: true, characterData: true, subtree: true });
+  // インタビュー中の答えの欄
+  function sendLiveAnswer() {
+    const el = document.getElementById("liveAnswer"), t = el.value.trim();
+    if (!t || !interview.on) return;
+    el.value = "";
+    answerQuestion(t);
+  }
   let noticeTimer = null;
   function notice(msg, ms = 4000) {
     const t = document.getElementById("toast");
@@ -988,20 +937,19 @@
   // 🎤 と 送信 は、入力欄を使っているときだけ出す（文字がある・聞いている・インタビュー中は出したまま）
   const inputRow = document.getElementById("inputRow");
   function updateTyping() {
-    const on = [textInput, micBtn, sendBtn].includes(document.activeElement)
-      || textInput.value.trim() !== "" || isListening || interview.on;
-    inputRow.classList.toggle("typing", on);
+    inputRow.classList.toggle("typing", textInput.value.trim() !== "");
+    // 入力欄は文字に合わせて高くなる（最大 160px）
+    textInput.style.height = "auto";
+    textInput.style.height = Math.min(160, textInput.scrollHeight) + "px";
   }
-  textInput.addEventListener("focus", updateTyping);
   textInput.addEventListener("input", updateTyping);
-  textInput.addEventListener("blur", () => setTimeout(updateTyping, 200));
   // ボタンを押しても入力欄から外れないように（押した瞬間にボタンが消えないように）
   [micBtn, sendBtn].forEach(b => b.addEventListener("mousedown", e => e.preventDefault()));
 
   // ＋ → カメラ: その場で撮って、写真と同じように入れる
   let camStream = null;
   async function openCamera() {
-    document.getElementById("plusMenu").classList.remove("open");
+    closeMenus();
     try {
       camStream = await navigator.mediaDevices.getUserMedia({ video: true });
     } catch (e) { notice("⚠️ カメラを使えませんでした: " + e.message); return; }
@@ -1071,7 +1019,7 @@
       if (res.ok) {
         const data = await res.json();
         const displayUrl = data.url ? data.url.replace(/^https?:\/\//, "") : "未接続";
-        document.getElementById("colabStatusText").innerText = `🌐 Colab: ${displayUrl.length > 25 ? displayUrl.slice(0, 22) + "..." : displayUrl}`;
+        document.getElementById("colabStatusText").innerText = `Colab: ${displayUrl.length > 25 ? displayUrl.slice(0, 22) + "..." : displayUrl}`;
       }
     } catch (e) {}
   }
