@@ -248,6 +248,9 @@
   <a href="/static/persona.html"><svg><use href="#i-gear"/></svg>人格・家族の設定</a>
   <label for="avatarInput"><svg><use href="#i-photo"/></svg>写真1枚から顔を作り直す</label>
   <div class="item"><svg><use href="#i-voice"/></svg><select id="voiceSelect" title="声の切り替え" onchange="selectVoice(this.value)"></select></div>
+  <div class="sec">GPU（口パク・学習した声）</div>
+  <div class="item" style="cursor:default"><svg><use href="#i-gear"/></svg><span id="gpuText" style="flex:1;font-size:13px;color:var(--text2)">確かめています...</span>
+    <button class="pill-btn" id="gpuBtn" style="height:32px;padding:0 12px;font-size:13px;margin:0" onclick="toggleGpu()">起動</button></div>
   <div class="foot"><span id="colabStatusText">Colab: 接続確認中...</span>
     <button class="colab-edit-btn" onclick="editColabUrl()" title="Colab URLを手動で変更">URL変更</button></div>
 </div>
@@ -616,11 +619,22 @@
     if (isListening && recognition) {
       recognition.stop();
     }
+    textInput.value = "";
+    updateTyping();
+    await waitIdle();  // あいさつや質問を話している途中なら、話し終わってから送る
+    if (ADJUST_HINT.test(text)) chatAdjust(text);  // 直しらしい言葉なら、返事と並行して人柄に入れる
+    await runTurn({ message: text, mode: "chat" });
+  }
 
+  // 1回分の話す処理。mode: chat = いつもの会話、greet = 開いたときのあいさつ、say = 決まった文（質問）をそのまま読む
+  // opts.quiet = 失敗しても窓を出さない、opts.keepSubtitle = 字幕を書きかえない（質問の文をそのまま出す）
+  let turnBusy = false;
+  function talkBusy() { return turnBusy || !streamDone || schedMode || !!currentTalk || segQueue.length > 0; }
+  async function runTurn(body, opts = {}) {
+    turnBusy = true;
     setControlsDisabled(true);
     ensureAudioCtx();  // 声を流す準備（ブラウザはクリック・キー操作の中でしか音を出せない）
-    textInput.value = "";
-    subtitle.innerText = "";
+    if (!opts.keepSubtitle) subtitle.innerText = "";
     statusDot.className = "status-dot thinking";
     statusText.innerText = "🤔 考え中...";
 
@@ -654,11 +668,11 @@
       if (ev.type === "segment") {
         if (ev.index === 0) {
           clearInterval(progressInterval);
-          replyText = emotionIcons[ev.emotion] || "";
+          replyText = "";  // 字幕はアバターの言葉だけ（感情の絵文字は付けない。Gemini と同じ）
           replyEmotion = ev.emotion || "normal";
         }
         replyText += ev.text;
-        subtitle.innerText = replyText;
+        if (!opts.keepSubtitle) subtitle.innerText = replyText;
         if (ev.audio || schedMode) {
           enqueueVoicedSegment(ev.video, ev.audio);
         } else {
@@ -673,7 +687,7 @@
       const response = await fetch("/chat_stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, idle_time: idleVideo.currentTime || 0,
+        body: JSON.stringify({ ...body, idle_time: idleVideo.currentTime || 0,
                                speaker_id: document.getElementById("speakerSelect").value || "guest" })
       });
 
@@ -699,8 +713,9 @@
       }
     } catch (err) {
       console.error(err);
-      alert(`エラー: ${err.message}`);
+      if (opts.quiet) notice(`⚠️ 声で話せませんでした（${err.message}）`); else alert(`エラー: ${err.message}`);
     } finally {
+      turnBusy = false;
       clearInterval(progressInterval);
       streamDone = true;
       // すでに全区間を再生し終えている（または1つも届かなかった）場合はここで待機に戻す
@@ -866,6 +881,7 @@
     document.getElementById("interviewInfo").innerText = `インタビュー中（答えた数 ${interview.n}）`;
     subtitle.innerText = q.q;
     if (q.why) subtitle.title = `ねらい: ${q.why}`;
+    speakQuestion(interview.i);
   }
   function answerQuestion(text) {
     const q = interview.qs[interview.i], w = who();
@@ -970,6 +986,84 @@
       if (!b) { notice("⚠️ 撮れませんでした"); return; }
       sendMaterial({ files: [new File([b], `camera_${Date.now()}.jpg`, { type: "image/jpeg" })] });
     }, "image/jpeg", 0.92);
+  }
+
+
+  // ====================================================
+  // アバターから話す: 開いたときのあいさつ・インタビューの質問の読み上げ（2026-12-13 企画書 3章の1・2）
+  // ====================================================
+  function waitIdle() {
+    return new Promise(res => { const t = setInterval(() => { if (!talkBusy()) { clearInterval(t); res(); } }, 150); });
+  }
+  let speakChain = Promise.resolve();
+  function speakQuestion(i) {
+    // 前の質問を話している間に答えたら、話し終わってから次を読む。その間にさらに進んでいたら古い質問は読まない
+    speakChain = speakChain.then(waitIdle).then(() => {
+      if (!interview.on || interview.i !== i) return;
+      const q = interview.qs[i];
+      return runTurn({ message: q.q, mode: "say" }, { quiet: true, keepSubtitle: true }).then(() => setControlsDisabled(false));
+    });
+  }
+  // 開いたらアバターから話しかける。ブラウザは人が一度も触っていないと音を出せないので、
+  // 出せるときはすぐ、出せないときは最初に画面に触れたときにあいさつする
+  let greeted = false;
+  function greet() {
+    if (greeted) return;
+    greeted = true;
+    document.removeEventListener("pointerdown", greet, true);
+    document.removeEventListener("keydown", greet, true);
+    setTimeout(() => runTurn({ message: "", mode: "greet" }, { quiet: true }), 50);
+  }
+  setTimeout(() => {
+    const ctx = ensureAudioCtx();
+    if (ctx.state === "running") greet();
+    else {
+      document.addEventListener("pointerdown", greet, true);
+      document.addEventListener("keydown", greet, true);
+    }
+  }, 1200);
+
+
+  // GPU（Colab）の起動・停止。準備のページと同じ仕組み（/api/colab/start・stop）
+  let gpuState = {};
+  async function loadGpu() {
+    try {
+      const d = await (await fetch("/api/prep/state")).json();
+      const L = d.launch || {}, c = d.colab || {};
+      gpuState = { running: c.connected || ["starting", "started"].includes(L.state), ready: d.launch_ready };
+      const t = c.vc_ready ? "使えます（学習した声）" : c.connected ? "つながっています" : L.state === "starting" ? (L.detail || "起動しています...") : "止まっています";
+      document.getElementById("gpuText").innerText = t;
+      const b = document.getElementById("gpuBtn");
+      b.innerText = gpuState.running ? "止める" : "起動";
+      b.disabled = !d.launch_ready;
+    } catch (e) {}
+  }
+  async function toggleGpu() {
+    const stop = gpuState.running;
+    if (stop && !confirm("GPU を止めますか？（口パクの動画が作れなくなります）")) return;
+    try {
+      const r = await fetch(`/api/colab/${stop ? "stop" : "start"}`, { method: "POST" });
+      if (!r.ok) throw new Error((await r.json()).detail || "できませんでした");
+      notice(stop ? "GPU を止めました" : "GPU を起動しています（数分かかります）");
+    } catch (e) { notice("⚠️ " + e.message); }
+    loadGpu();
+  }
+  loadGpu();
+  setInterval(loadGpu, 10000);
+
+
+  // 会話の中の直し（「もっとフランクな口調で」「声を少し低くして」など）。直しらしい言葉のときだけサーバーで判定する
+  const ADJUST_HINT = /(もっと|少し|すこし|ちょっと|あまり|なるべく).*(して|にして|しないで|てほしい|て欲しい|で話|で喋|でしゃべ)|口調|話し方|しゃべり方|喋り方|語尾|敬語|タメ口|方言|声を|声が|声の|見た目|表情|目を|顔を|髪/;
+  async function chatAdjust(text) {
+    try {
+      const r = await fetch("/api/persona/chat_adjust", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, ...who() }) });
+      const d = await r.json();
+      if (d.kind === "persona") notice(`✏️ 話し方・性格を直しました: ${d.instruction}\n次の返事から変わります（違ったら ↶ で戻せます）`, 7000);
+      else if (d.kind === "voice") notice("🎙️ 声を言葉で直す仕組みはまだありません（準備のページで学習し直すと変わります）", 7000);
+      else if (d.kind === "look") notice("👤 見た目を言葉で直す仕組みはまだありません（準備のページで顔を作り直せます）", 7000);
+      loadProgress();
+    } catch (e) {}
   }
 
   // Colab URL の自動監視と手動変更

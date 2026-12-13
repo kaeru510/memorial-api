@@ -198,6 +198,27 @@ except Exception as _e:
 def live_system_instruction(person_id):
     return brain.build_system_instruction(LIVE_INSTRUCTION, person_id)
 
+def greet_message(person_id):
+    """開いたときのあいさつを頼む文（相手には見せない）"""
+    person = brain.list_people().get(person_id) or {}
+    call = person.get("call_name") or person.get("name") or ""
+    who = f"{call}が" if call else "相手が"
+    return (f"（{who}いま会いに来てくれました。あなたから先に、短くあいさつして、ひとこと話しかけてください。"
+            "この括弧の中の文には触れないでください）")
+
+def one_off_chat(person_id):
+    """あいさつ用。いつもの会話と同じ人物設定と記録で作るが、この1回は会話の記録に残さない"""
+    history = [types.Content(role=r, parts=[types.Part(text=t)]) for r, t in brain.recent_history(person_id)]
+    return gemini_client.chats.create(
+        model=GEMINI_MODEL, history=history,
+        config=types.GenerateContentConfig(system_instruction=brain.build_system_instruction(SYSTEM_INSTRUCTION, person_id),
+                                           temperature=0.7, max_output_tokens=150))
+
+def say_segments(text):
+    """決まった文を文ごとに区切って (感情, 文) を返す（Gemini を使わない）"""
+    parts = [p for p in re.split(r"(?<=[。！？!?])", text.strip()) if p.strip()]
+    return [("calm", p.strip()) for p in parts] or [("calm", text.strip())]
+
 if VOICE_ENGINE == "live_vc":
     live.prewarm(live_system_instruction(brain.GUEST_ID))  # 最初の返事から接続待ちをなくす
 
@@ -612,6 +633,9 @@ class ChatStreamRequest(BaseModel):
     message: str
     idle_time: float = 0.0  # 送信時点の待機動画の再生位置（秒）
     speaker_id: str = "guest"  # 話している家族（brain/people.json の id）
+    # chat = いつもの会話、greet = 開いたときにアバターからあいさつ、say = 決まった文（インタビューの質問）をそのまま読む。
+    # greet と say は会話の記録に残さない（2026-12-13 企画書: 開くと話しかける・インタビューはアバターが声で質問する）
+    mode: str = "chat"
 
 def wav_duration(wav_bytes):
     with wave.open(io.BytesIO(wav_bytes)) as w:
@@ -827,8 +851,11 @@ def live_vc_stream(req, person_id, t_send):
     """Gemini 4 Live の返事を、かたまりごとに 声変換→口パク して NDJSON で返す（chat_stream の live_vc 版）"""
     total_start = time.time()
     clock = {"t_send": t_send, "idle_time": req.idle_time, "prev_end": 0.0, "turn_id": secrets.token_hex(6)}
-    emotion_future = emotion_executor.submit(classify_emotion, req.message)
+    # あいさつは会えたうれしさの顔で（依頼の文から判定すると normal になった）
+    emotion_future = emotion_executor.submit(lambda: "happy") if req.mode == "greet" else \
+        emotion_executor.submit(classify_emotion, req.message)
     sysinst = live_system_instruction(person_id)
+    message = greet_message(person_id) if req.mode == "greet" else req.message
     state = {"emotion": None, "jobs": [], "reply_text": "", "info": {}, "error": None, "done": False}
     cond = threading.Condition()
 
@@ -836,7 +863,7 @@ def live_vc_stream(req, person_id, t_send):
         """Live の声を受け取り、かたまりができるたびに 声変換→口パク を依頼する（送る側とは別スレッド）"""
         try:
             history = [(r, EMOTION_TAG.sub("", t)) for r, t in brain.recent_history(person_id)]  # 感情タグは読ませない
-            for kind, a, b in live.reply(sysinst, history, req.message):
+            for kind, a, b in live.reply(sysinst, history, message):
                 if kind == "error":
                     raise RuntimeError(a)
                 if kind == "done":
@@ -882,14 +909,48 @@ def live_vc_stream(req, person_id, t_send):
         if info:
             print(f"📡 Live: 接続 {info.get('connect_sec')}秒（予備の接続 {'使用' if info.get('spare_used') else 'なし'}）, "
                   f"最初の声 {info.get('first_audio_sec')}秒")
-        if reply_text:
+        if reply_text and req.mode == "chat":
             brain.log_turn(person_id, req.message, f"[{emotion or 'normal'}] {reply_text}")
             threading.Thread(target=brain.maybe_update_memory, args=(gemini_client, GEMINI_MODEL, person_id),
                              daemon=True).start()
 
+def say_vc_stream(req, t_send):
+    """決まった文（インタビューの質問）を、文字どおりに 手元の音声合成 → 学習した声に変換 → 口パク。
+    Live に「そのまま読んで」と頼むと 5回中2回は前置きを付けたり黙ったりした（2026-12-13）ので、Live を通さない"""
+    clock = {"t_send": t_send, "idle_time": req.idle_time, "prev_end": 0.0, "turn_id": secrets.token_hex(6)}
+
+    def make(i, text):
+        wav = synthesize_speech(text, 30, SEG_SILENCE, SEG_SILENCE)
+        with wave.open(io.BytesIO(wav)) as w:  # 口パクの1コマ（40ms）の倍数の長さにそろえる（声と動画の長さを合わせる）
+            sr, pcm = w.getframerate(), w.readframes(w.getnframes())
+        frame = sr // 25 * 2
+        pcm += b"\0" * ((-len(pcm)) % frame)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(pcm)
+        seg = {"wav": buf.getvalue(), "ctx_sec": 0.0, "la_sec": 0.0}
+        return render_segment_vc(i, seg, text, clock, "calm"), len(pcm) / 2 / sr
+
+    futs = [(text, remote_executor.submit(make, i, text)) for i, (_, text) in enumerate(say_segments(req.message))]
+    try:
+        for i, (text, fut) in enumerate(futs):
+            (mp4, audio_b64), dur = fut.result()
+            ev = {"type": "segment", "index": i, "emotion": "calm", "text": text, "duration": dur,
+                  "video": base64.b64encode(mp4).decode("ascii")}
+            if audio_b64:
+                ev["audio"] = audio_b64
+            yield json.dumps(ev) + "\n"
+        yield json.dumps({"type": "done"}) + "\n"
+    except Exception as e:
+        traceback.print_exc()
+        yield json.dumps({"type": "error", "detail": f"{type(e).__name__}: {e}"}, ensure_ascii=False) + "\n"
+    print(f"🗣 [読み上げ] {req.message}（{time.time() - t_send:.2f}秒）")
+
 @app.post("/chat_stream")
 def chat_stream(req: ChatStreamRequest):
     t_send = time.time()
+    if req.mode == "say" and VOICE_ENGINE == "live_vc" and colab_vc_ready:
+        return StreamingResponse(say_vc_stream(req, t_send), media_type="application/x-ndjson")
 
     if VOICE_ENGINE == "live_vc" and colab_vc_ready:
         def live_event_stream():
@@ -928,7 +989,13 @@ def chat_stream(req: ChatStreamRequest):
         reply_emotion = None  # 1回の返事は1つの感情で統一（声と顔が途中で変わると分かりにくい）
         person_id = req.speaker_id if req.speaker_id in brain.list_people() else brain.GUEST_ID
         try:
-            for i, (emotion, seg) in enumerate(iter_reply_segments(req.message, get_chat(person_id))):
+            if req.mode == "say":
+                segs = say_segments(req.message)
+            elif req.mode == "greet":
+                segs = iter_reply_segments(greet_message(person_id), one_off_chat(person_id))
+            else:
+                segs = iter_reply_segments(req.message, get_chat(person_id))
+            for i, (emotion, seg) in enumerate(segs):
                 reply_emotion = reply_emotion or normalize_emotion(emotion)
                 emotion = reply_emotion
                 print(f"🤖 [区間{i + 1} ({emotion})] ({time.time() - total_start:.2f}秒): {seg}")
@@ -955,9 +1022,10 @@ def chat_stream(req: ChatStreamRequest):
             yield json.dumps({"type": "done"}) + "\n"
             # 会話を保存し、数往復ごとに「相手について覚えていること」を更新（返事は待たせない）
             reply_text = "".join(seg for _, seg, _ in jobs)
-            brain.log_turn(person_id, req.message, f"[{reply_emotion or 'normal'}] {reply_text}")
-            threading.Thread(target=brain.maybe_update_memory, args=(gemini_client, GEMINI_MODEL, person_id),
-                             daemon=True).start()
+            if req.mode == "chat":
+                brain.log_turn(person_id, req.message, f"[{reply_emotion or 'normal'}] {reply_text}")
+                threading.Thread(target=brain.maybe_update_memory, args=(gemini_client, GEMINI_MODEL, person_id),
+                                 daemon=True).start()
         except Exception as e:
             traceback.print_exc()
             yield json.dumps({"type": "error", "detail": f"{type(e).__name__}: {e}"}, ensure_ascii=False) + "\n"
@@ -1318,6 +1386,33 @@ def api_persona_adjust(req: AdjustRequest):
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="どう直すかを書いてください")
     return brain.adjust(gemini_client, GEMINI_MODEL, req.text, req.respondent, req.relation)
+
+# 会話の中の直し（企画書 3章の4: 話しながら「もっとフランクな口調で」などと直す）。
+# ブラウザが直しらしい言葉のときだけ呼ぶ。本当に直しの指示かを判定し、話し方・性格ならそのまま人柄に入れる
+CHAT_ADJUST_PROMPT = """次の発言は、会話の相手（AI のアバター）に向けた「話し方・性格・声・見た目を変えてほしい」という指示ですか？
+JSON で {{"kind": "persona" | "voice" | "look" | "none", "instruction": "直しの内容を短く"}} の形だけで答えてください。
+persona = 話し方・口調・語尾・性格・態度・話の長さ、voice = 声の高さ・速さ・声の質、look = 顔・目・表情・髪などの見た目、
+none = 直しの指示ではない（ふつうの会話・質問・お願い。例: もっと話して、ちょっと待って、教えて）。
+発言: {text}"""
+
+@app.post("/api/persona/chat_adjust")
+def api_persona_chat_adjust(req: AdjustRequest):
+    text = req.text.strip()
+    if not text:
+        return {"kind": "none"}
+    try:
+        r = gemini_client.models.generate_content(model=GEMINI_MODEL, contents=CHAT_ADJUST_PROMPT.format(text=text),
+            config=types.GenerateContentConfig(temperature=0, max_output_tokens=120, response_mime_type="application/json"))
+        d = json.loads(r.text or "{}")
+    except Exception as e:
+        print(f"⚠️ 会話の中の直しの判定に失敗: {e}")
+        return {"kind": "none"}
+    kind = d.get("kind") if d.get("kind") in ("persona", "voice", "look") else "none"
+    ins = (d.get("instruction") or text).strip()
+    print(f"✏️ 会話の中の直し: {kind} / {ins}")
+    if kind == "persona":
+        brain.adjust(gemini_client, GEMINI_MODEL, ins, req.respondent, req.relation)
+    return {"kind": kind, "instruction": ins}
 
 @app.post("/api/persona/undo")
 def api_persona_undo():

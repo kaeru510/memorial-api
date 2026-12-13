@@ -51,3 +51,7 @@ voice_setting.json
 
 # 脳（人格・家族・会話の記憶）は実在の人物の個人情報なので公開しない
 brain/
+
+# 手元のサーバーの記録（2026-12-13）
+server_out.log
+server_err.log
