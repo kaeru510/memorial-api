@@ -1474,7 +1474,11 @@ def _look_stage():
         cnt = h.get("count") or {}
         frac = min(1.0, sum(cnt.values()) / (h["total"] * max(1, len(cnt))))
         left = (h["total"] * len(cnt) - sum(cnt.values())) * (h.get("sec_per_frame") or 0.15)
+        if frac >= 1 or h.get("state") == "done":  # 描き終わり、手元に写すまで（約1分）
+            return 99, "本人の写真で話しています。動きと表情を仕上げています", h
         return 30 + int(70 * frac), f"本人の写真で話しています。動きと表情を描いています {int(frac * 100)}%（あと約{max(1, round(left / 60))}分）", h
+    if h and h.get("state") != "error":  # GPU にはつながっているが、まだ描き始めの返事がない（写真を選んだ直後）
+        return 30, "本人の写真で話しています。動きと表情を描き始めています", {"state": "starting"}
     return 30, "本人の写真で話しています（動きと表情は GPU につながると描きます）", None
 
 @app.get("/api/progress")
