@@ -1448,23 +1448,68 @@ def api_persona_undo():
         raise HTTPException(status_code=404, detail="戻せる前の版がありません")
     return res
 
+def _same_file(a, b):
+    try:
+        return os.path.getsize(a) == os.path.getsize(b) and open(a, "rb").read() == open(b, "rb").read()
+    except OSError:
+        return False
+
+def _look_stage():
+    """見た目がどこまで本人に近づいたか（2026-12-14 似る順に重ねる）:
+    マネキン 0 → 写真の顔で話す 30 → 首・まばたきの動きと表情（GPU が少しずつ描く）→ 100"""
+    face = os.path.exists(FACE_IMG_PATH)
+    if not face or _same_file(FACE_IMG_PATH, os.path.join(MANNEQUIN_DIR, "mannequin.jpg")):
+        return 0, "マネキン", None
+    # 写真を選ぶと前の顔の写しは控えに移り、全部描き終わると新しい写しができる。写しがない = 描いている途中
+    if os.path.isdir(avatar_pack.COPY_DIR):
+        emos = [e for e in ("happy", "calm", "sad") if os.path.exists(os.path.join(STATIC_DIR, f"avatar_idle_{e}.mp4"))]
+        return 70 + 10 * len(emos), f"本人の写真・動き・表情 {len(emos)}/3", None
+    h = None
+    try:
+        url = fetch_latest_colab_url()
+        h = _stream_head(url, 0, timeout=5) if url else None
+    except Exception:
+        pass
+    if h and h.get("apply") and h.get("state") not in ("replaced", "error") and h.get("total"):
+        cnt = h.get("count") or {}
+        frac = min(1.0, sum(cnt.values()) / (h["total"] * max(1, len(cnt))))
+        left = (h["total"] * len(cnt) - sum(cnt.values())) * (h.get("sec_per_frame") or 0.15)
+        return 30 + int(70 * frac), f"本人の写真で話しています。動きと表情を描いています {int(frac * 100)}%（あと約{max(1, round(left / 60))}分）", h
+    return 30, "本人の写真で話しています（動きと表情は GPU につながると描きます）", None
+
 @app.get("/api/progress")
 def api_progress():
-    """見た目・声・人柄がどこまでできているか（画面の上に出す）"""
-    face = os.path.exists(FACE_IMG_PATH)
-    emos = [e for e in ("happy", "calm", "sad") if os.path.exists(os.path.join(STATIC_DIR, f"avatar_idle_{e}.mp4"))]
-    look = 0 if not face else 60 + 40 * len(emos) // 3
+    """見た目・声・人柄がどこまで本人に近づいたか（画面の上に出す）と、次に何を入れると似るか"""
+    look, look_detail, drawing = _look_stage()
     voice_trained = os.path.exists(VC_MODEL_PATH)
-    voice = 100 if voice_trained else 0
+    pst = prep.S.get("step")
+    if voice_trained:
+        voice, voice_detail = 100, "本人の声（学習した声）"
+    elif pst in ("training", "testing", "trial"):
+        voice, voice_detail = 60, "本人の声を学習しています（声と顔の準備のページ）"
+    elif pst == "checked" and prep.S.get("can_train"):
+        voice, voice_detail = 30, "本人の声の録音を確かめました。学習に進めます"
+    else:
+        voice, voice_detail = 0, "まだ読み上げの声"
     data = brain.get_persona()
     comp = brain.completeness(data["responses"])["all"]
     bonus = min(30, 3 * (len(data.get("extra", [])) + len(data.get("feedback", []))) + 5 * len(data.get("materials", [])))
     persona = min(100, comp + bonus) if data.get("prompt") else 0
-    return {"look": look, "voice": voice, "persona": persona, "undo": brain.history_count(),
-            "detail": {"look": f"写真{'あり' if face else 'なし'}・表情 {len(emos)}/3",
-                       "voice": "学習した声" if voice_trained else "まだ（読み上げの声）",
-                       "persona": f"質問 {comp}%・追加の答え {len(data.get('extra', []))}・判定 {len(data.get('feedback', []))}"
-                                  f"・資料 {len(data.get('materials', []))}・直し {len(data.get('adjustments', []))}"}}
+    persona_detail = (f"質問 {comp}%・追加の答え {len(data.get('extra', []))}・判定 {len(data.get('feedback', []))}"
+                      f"・資料 {len(data.get('materials', []))}・直し {len(data.get('adjustments', []))}")
+    # 次に入れると似るもの（似る順: 顔 → 声 → 人柄）
+    if look == 0:
+        nxt = {"action": "photo", "text": "本人の顔写真を1枚選ぶと、すぐその顔で話します"}
+    elif voice == 0:
+        nxt = {"action": "prep", "text": "本人の声の入った動画か音声（合わせて2分ほど）を入れると、本人の声になります"}
+    elif voice < 100:
+        nxt = {"action": "prep", "text": "声と顔の準備のページで、声の学習を進めてください"}
+    elif persona < 80:
+        nxt = {"action": "interview", "text": "インタビューに答えると、話し方と人柄が本人に近づきます"}
+    else:
+        nxt = {"action": "", "text": "違うところは、話しかけて直してください（例: もっとくだけた話し方に）"}
+    return {"look": look, "voice": voice, "persona": persona, "undo": brain.history_count(), "next": nxt,
+            "drawing": bool(drawing), "detail": {"look": look_detail, "voice": voice_detail, "persona": persona_detail}}
 
 @app.get("/api/people")
 def api_people():
@@ -1580,10 +1625,10 @@ def avatar_mannequin():
     print(f"🧑‍🎨 マネキンに切り替えました（{time.time() - t0:.1f}秒）")
     return {"status": "success", "elapsed": round(time.time() - t0, 1), "idle_video_url": f"/static/avatar_idle.mp4?t={int(time.time())}"}
 
-def _stream_head(url, job_id):
+def _stream_head(url, job_id, timeout=30):
     import struct
     r = requests.get(f"{url}/api/stream/frames", params={"id": job_id, "have": "999999,999999,999999,999999"},
-                     headers=TUNNEL_HEADERS, timeout=30)
+                     headers=TUNNEL_HEADERS, timeout=timeout)
     r.raise_for_status()
     n = struct.unpack(">I", r.content[:4])[0]
     return json.loads(r.content[4:4 + n].decode("utf-8"))

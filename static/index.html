@@ -32,6 +32,17 @@
     .prog { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text3); }
     .prog .pbar { width: 28px; height: 3px; background: var(--surface3); border-radius: 2px; overflow: hidden; }
     .prog .pbar div { height: 100%; background: var(--accent); width: 0; transition: width .6s; }
+    .progress-row { cursor: pointer; }
+    /* 進み具合のシート: 見た目・声・人柄がどこまで本人に近づいたかと、次に入れるもの */
+    .prog-item { padding: 10px 8px; }
+    .prog-item .head { display: flex; justify-content: space-between; font-size: 15px; color: var(--text); }
+    .prog-item .head span:last-child { color: var(--text2); font-size: 13px; }
+    .prog-item .bar { height: 6px; background: var(--surface3); border-radius: 3px; overflow: hidden; margin: 8px 0 6px; }
+    .prog-item .bar div { height: 100%; background: var(--accent); transition: width .6s; }
+    .prog-item small { color: var(--text3); font-size: 12px; }
+    .prog-next { margin-top: 10px; background: var(--surface2); border-radius: 16px; padding: 14px 16px; font-size: 14px; color: var(--text);
+                 display: flex; align-items: center; gap: 12px; }
+    .prog-next span { flex: 1; }
     .pill-btn { height: 36px; padding: 0 16px; border-radius: 18px; border: 0; background: var(--surface2); color: var(--text);
                 font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; flex: none; margin-right: 4px; }
     .pill-btn:hover { background: var(--surface3); }
@@ -182,7 +193,7 @@
     <button class="icon-btn opener" title="メニュー" onclick="toggleDrop('moreMenu')"><svg><use href="#i-menu"/></svg></button>
     <div class="title">
       <div class="name" id="avatarName">アバター</div>
-      <div class="progress-row" id="progressRow">
+      <div class="progress-row" id="progressRow" title="どこまで本人に近づいたか（押すと詳しく）" onclick="openProgress()">
         <span class="prog" id="pLook" title=""><span>見た目</span><span class="pbar"><div></div></span></span>
         <span class="prog" id="pVoice" title=""><span>声</span><span class="pbar"><div></div></span></span>
         <span class="prog" id="pPersona" title=""><span>人柄</span><span class="pbar"><div></div></span></span>
@@ -245,6 +256,11 @@
 </div>
 
 <div class="scrim" id="scrim"></div>
+<div class="plus-menu" id="progressSheet">
+  <div class="sheet-handle"></div>
+  <div id="progList"></div>
+  <div class="prog-next" id="progNext"><span id="progNextText"></span><button class="pill-btn" id="progNextBtn" style="margin:0;background:var(--surface3)"></button></div>
+</div>
 <div class="drawer" id="moreMenu">
   <div class="sec">話している人</div>
   <div class="item"><svg><use href="#i-person"/></svg><select id="speakerSelect" onchange="saveSpeaker(this.value)"></select></div>
@@ -354,6 +370,7 @@
       if (sy.status === "success") setupEmotionIdle(sy.emotion_video_urls || {});
       document.querySelector(".avatar-viewport").classList.remove("stream-on");
       notice("✨ マネキンになりました。写真を選ぶと、その人の顔になります", 6000);
+      loadProgress();
     } catch (e) {
       if (!prevView) document.querySelector(".avatar-viewport").classList.remove("stream-on");
       notice("⚠️ " + e.message, 8000);
@@ -961,6 +978,7 @@
       await siStart(data.id, file);
       setControlsDisabled(false);
       notice("✨ 新しい顔に切り替えました。動きは少しずつなめらかになります（全部そろうまで約8分）", 6000);
+      loadProgress();
 
     } catch (err) {
       console.error(err);
@@ -978,9 +996,13 @@
   // ====================================================
   // 見た目・声・人柄の進み具合 ／ 資料・写真 ／ 話し方の直し ／ 1つ前に戻す ／ インタビュー（2026-12-13）
   // ====================================================
+  // 進み具合: 見た目・声・人柄がどこまで本人に近づいたか。似る順（顔 → 声 → 人柄）に、次に入れるものを出す
+  let lastProgress = null, progTimer = null;
+  const NEXT_BTN = { photo: "写真を選ぶ", prep: "声と顔の準備へ", interview: "インタビューする" };
   async function loadProgress() {
+    clearTimeout(progTimer);
     try {
-      const p = await (await fetch("/api/progress")).json();
+      const p = lastProgress = await (await fetch("/api/progress")).json();
       for (const [id, k] of [["pLook", "look"], ["pVoice", "voice"], ["pPersona", "persona"]]) {
         const el = document.getElementById(id);
         el.querySelector(".pbar div").style.width = p[k] + "%";
@@ -988,10 +1010,37 @@
       }
       document.getElementById("undoBtn").disabled = !p.undo;
       document.getElementById("undoBtn").style.opacity = p.undo ? 1 : .4;
+      renderProgress();
     } catch (e) {}
+    // GPU が動きと表情を描いている間は、こまめに見る
+    progTimer = setTimeout(loadProgress, lastProgress && lastProgress.drawing ? 8000 : 30000);
+  }
+  function renderProgress() {
+    const p = lastProgress;
+    if (!p) return;
+    document.getElementById("progList").innerHTML = [["見た目", "look"], ["声", "voice"], ["人柄", "persona"]].map(([n, k]) =>
+      `<div class="prog-item"><div class="head"><span>${n}</span><span>${p[k]}%</span></div>
+        <div class="bar"><div style="width:${p[k]}%"></div></div><small>${p.detail[k]}</small></div>`).join("");
+    const nx = p.next || {};
+    document.getElementById("progNextText").innerText = "次: " + (nx.text || "");
+    const b = document.getElementById("progNextBtn");
+    b.style.display = NEXT_BTN[nx.action] ? "" : "none";
+    b.innerText = NEXT_BTN[nx.action] || "";
+    b.onclick = () => {
+      closeMenus();
+      if (nx.action === "photo") document.getElementById("avatarInput").click();
+      else if (nx.action === "prep") location.href = "/static/prep.html";
+      else if (nx.action === "interview" && !interview.on) startInterview();
+    };
+  }
+  function openProgress() {
+    closeMenus();
+    renderProgress();
+    document.getElementById("progressSheet").classList.add("open");
+    scrim.classList.add("on");
+    loadProgress();
   }
   loadProgress();
-  setInterval(loadProgress, 30000);
 
   function who() {
     const sel = document.getElementById("speakerSelect");
