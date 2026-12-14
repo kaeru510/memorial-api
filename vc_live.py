@@ -357,6 +357,8 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
         ramp_in: int = Form(0),
         ctx_sec: float = Form(0.0),
         la_sec: float = Form(0.0),
+        idle_n: int = Form(0),
+        idle_mode: str = Form(""),
     ):
         """Live の声のかたまり → 学習した声に変換 → 口パク動画。turn_id があれば区間順にコマ位置を連結。
         口パクは変換前の Live の声（かたまりの部分）で作り、その間に声を変換して、最後に合わせる"""
@@ -424,7 +426,7 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
                 tm["gpu_wait"] = time.time() - t_lock
                 t_lip = time.time()
                 fast_process_pipeline(None, live_wav, my_start, video_mp4, emotion or None, ramp_in, exact=True,
-                                      mux_audio=False)
+                                      mux_audio=False, idle_n=idle_n, idle_mode=idle_mode)
                 tm["lipsync"] = time.time() - t_lip
             t_w = time.time()
             vc_sec = vc_future.result(timeout=30)

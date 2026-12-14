@@ -213,6 +213,12 @@ wav2lip_batch_size = 128
 
 def reload_avatar_cache(loop_video_path="/content/base_avatar_loop.mp4", cache_file_path="/content/base_avatar_cache.npz"):
     global cached_frames, cached_coords, cached_fps, gpu_face_tensor
+    stream_avatar.update(active=False, job=None)  # 少しずつ伸びる待機ループの途中なら、そちらはもう口パクの元に足さない
+    try:  # 別の顔に替わったので、その仕事は止める（GPU を空ける。画面には「替わった」と伝わる）
+        if stream_job.get("apply") and stream_job.get("state") == "running":
+            stream_job.update(id=stream_job["id"] + 1, state="replaced", detail="別の顔に替わりました")
+    except NameError:
+        pass  # 起動の途中（stream_job はまだない）
     if not (os.path.exists(loop_video_path) and os.path.exists(cache_file_path)):
         print("ℹ️ キャッシュファイルが未生成です。setup_avatar を実行して生成してください。")
         return False
@@ -269,6 +275,9 @@ try:
 except Exception as e:
     print(f"⚠️ 感情プリセットの読み込みをスキップ: {e}")
 emotion_cache = {}  # emotion -> {"frames": [...], "gpu": tensor}
+# 少しずつ伸びる待機ループを、今のアバター（口パクの元）として使っている途中か。active の間は
+# cached_frames・表情のコマが描けるたびに増え、口パクは描き終わったコマだけを使う（avail_frames）
+stream_avatar = {"active": False}
 
 def emotion_loop_path(emo):
     return f"/content/base_avatar_loop_{emo}.mp4"
@@ -621,19 +630,45 @@ def count_video_frames(audio_path, exact=False):
         i += 1
     return i + 1
 
-def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/content/final_synced_output.mp4", emotion=None, ramp_in=0, exact=False, mux_audio=True):
+def avail_frames(emotion=None):
+    """口パクに使えるコマ数。少しずつ伸びる待機ループ（stream）の途中は、描き終わったコマだけ（表情も同じ数まで）"""
+    n = len(cached_frames)
+    if stream_avatar["active"]:
+        # 写真のまま話している間は表情のコマがまだない（表情なしで口パク）
+        n = min([n] + [len(emotion_cache[e]["frames"]) for e in EMOTION_NAMES
+                       if e in emotion_cache and len(emotion_cache[e]["frames"]) > 0])
+    return n
+
+def frame_mapper(n, idle_mode=""):
+    """待機の再生位置 p（コマ、伸び続ける数）→ 使うコマの番号。
+    idle_mode = "pp": 0..n-1 を行って戻る（画面がまだ伸びている途中）/ それ以外: 前に進むだけのループ"""
+    if idle_mode == "pp":
+        if n < 2:
+            return lambda p: 0
+        period = 2 * (n - 1)
+        def f(p):
+            q = int(p) % period
+            return q if q < n else period - q
+        return f
+    return lambda p: int(p) % n
+
+def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/content/final_synced_output.mp4", emotion=None, ramp_in=0, exact=False, mux_audio=True, idle_n=0, idle_mode=""):
     """start_frame: ループ動画の何コマ目から合成を始めるか（区間をまたいで頭の動きを連続させる）
     emotion: 感情ループ（happy / calm / sad）を土台にする。未生成なら通常ループ
     ramp_in: 先頭の何コマで通常の顔から感情の顔へ徐々に移すか（返事の最初の区間で使い、表情の急変を防ぐ）
     exact: コマ数を声の長さちょうど（1コマ 1/fps 秒）にして、音を1つも切らない。
            ふつうの数え方だと最後の約0.13秒ぶんのコマが作られず、-shortest で声の最後が切れる。
            文の途中で区切る声のかたまり（案A）では、つなぎ目ごとに声が欠けて聞こえるため（2026-12-04）
-    mux_audio: False なら声なしの動画を作る（口パクは Live の声で作り、変換した声はあとで合わせるとき。vc_live.py）"""
+    mux_audio: False なら声なしの動画を作る（口パクは Live の声で作り、変換した声はあとで合わせるとき。vc_live.py）
+    idle_n, idle_mode: 画面の待機がいま使っているコマ数と再生のしかた（少しずつ伸びる待機ループのとき。
+           画面はまだ届いていないコマを持たないので、その数の範囲で口パクを作る。2026-12-14）"""
     t_start = time.time()
 
     if gpu_face_tensor is None or len(cached_frames) == 0:
         raise RuntimeError("アバターがセットアップされていません。まずアバター画像をセットアップしてください。")
     emo = emotion_cache.get(emotion) if emotion else None
+    if emo is not None and len(emo["frames"]) == 0:
+        emo = None  # 表情のコマがまだ1つも描けていない
     src_frames = emo["frames"] if emo else cached_frames
     src_tensor = emo["gpu"] if emo else gpu_face_tensor
 
@@ -660,17 +695,20 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
             i += 1
 
     num_frames = len(mel_chunks)
-    total_cached = len(cached_frames)
-    start_frame = int(start_frame) % total_cached
-    full_frames = [src_frames[(start_frame + idx) % total_cached].copy() for idx in range(num_frames)]
+    total_cached = avail_frames()
+    if idle_n > 0:
+        total_cached = max(1, min(total_cached, int(idle_n)))
+    fidx = frame_mapper(total_cached, idle_mode)
+    start_frame = int(start_frame)
+    full_frames = [src_frames[fidx(start_frame + idx)].copy() for idx in range(num_frames)]
     if emo and ramp_in > 0:
         # 頭の位置は通常ループと一致しているので、コマごとの重ね合わせで表情だけがなめらかに移る
         for idx in range(min(ramp_in, num_frames)):
             a = (idx + 1) / (ramp_in + 1)
             a = a * a * (3 - 2 * a)  # smoothstep（動き始めと終わりをゆっくり）
-            neutral = cached_frames[(start_frame + idx) % total_cached]
+            neutral = cached_frames[fidx(start_frame + idx)]
             full_frames[idx] = cv2.addWeighted(neutral, 1.0 - a, full_frames[idx], a, 0)
-    coords = [cached_coords[(start_frame + idx) % total_cached] for idx in range(num_frames)]
+    coords = [cached_coords[fidx(start_frame + idx)] for idx in range(num_frames)]
 
     t_gpu = time.time()
     t_fwd = t_cpu = t_blend = 0.0  # 推論の内訳（モデル計算・GPU→CPU・顔への貼り付け）
@@ -679,7 +717,7 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
         batch_c = coords[i:i + wav2lip_batch_size]
         cur_batch_len = len(batch_mels)
 
-        indices = [(start_frame + i + k) % total_cached for k in range(cur_batch_len)]
+        indices = [fidx(start_frame + i + k) for k in range(cur_batch_len)]
         img_tensor = src_tensor[indices]
         mel_tensor = torch.FloatTensor(np.array(batch_mels)).unsqueeze(1).to(device)
 
@@ -880,6 +918,32 @@ from fastapi.responses import FileResponse
 # 独自の FastAPI にルートを登録し、Gradio をその上にマウントして起動する（ngrok モード時）
 api_app = FastAPI()
 
+# 会話を最優先にする（2026-12-14）: 話す動画を作っている間（窓口の受付から返すまで）と、その後しばらくは、
+# 待機のコマを描くのを止める。待機のコマは1コマずつ描いているので、どこで止めても続きから描ける
+TALK_PATHS = ("/api/generate", "/api/generate_from_text", "/api/generate_from_audio_vc")
+talk_state = {"busy": 0, "last": 0.0}
+TALK_GRACE_SEC = 1.5  # 返事の区間と区間の間（次の区間がすぐ来る）にも描き始めないように
+
+@api_app.middleware("http")
+async def talk_priority(request, call_next):
+    if request.url.path not in TALK_PATHS:
+        return await call_next(request)
+    talk_state["busy"] += 1
+    try:
+        return await call_next(request)
+    finally:
+        talk_state["busy"] -= 1
+        talk_state["last"] = time.time()
+
+def wait_talk_quiet(job_id=None):
+    """会話が終わってしばらくたつまで待つ。待った秒数を返す"""
+    t0 = time.time()
+    while talk_state["busy"] > 0 or time.time() - talk_state["last"] < TALK_GRACE_SEC:
+        if job_id is not None and stream_job["id"] != job_id:
+            break
+        time.sleep(0.05)
+    return time.time() - t0
+
 @api_app.get("/api/idle_video")
 def api_idle_video(emotion: str = ""):
     """ブラウザ用の待機動画（口パク合成の元と同一のループ・同一画質）。?emotion=happy 等で感情ループ"""
@@ -932,7 +996,8 @@ def avatar_id():
 
 def avatar_info(quick=False):
     info = {"frames": len(cached_frames), "fps": cached_fps, "emotions": sorted(emotion_cache),
-            "busy": setup_job["state"] == "running"}
+            # 少しずつ伸びる待機ループで顔を作っている途中も「作り直し中」（手元の古い顔の写しを送り返されないように）
+            "busy": setup_job["state"] == "running" or stream_avatar["active"]}
     if not quick or not info["busy"]:
         info["id"] = avatar_id() if not info["busy"] else None
     if not quick:
@@ -1024,6 +1089,8 @@ def api_generate_from_text(
     emotion: str = Form(""),
     ramp_in: int = Form(0),
     seg_index: int = Form(0),
+    idle_n: int = Form(0),
+    idle_mode: str = Form(""),
 ):
     """テキスト → GPU音声合成 → 口パク動画 を Colab 内で一括実行（音声のアップロード往復も不要）
     turn_id を指定すると、同じ返答の区間を並行で受け付け、区間順にコマ位置を連結する（start_frame は区間0のみ使用）"""
@@ -1060,7 +1127,8 @@ def api_generate_from_text(
     out_mp4 = temp_wav.replace(".wav", ".mp4")
     try:
         with gpu_lock:
-            mp4_path = fast_process_pipeline(None, temp_wav, my_start, out_mp4, emotion or None, ramp_in)
+            mp4_path = fast_process_pipeline(None, temp_wav, my_start, out_mp4, emotion or None, ramp_in,
+                                             idle_n=idle_n, idle_mode=idle_mode)
         print(f"⚡ [テキスト→動画 完了] 合成 {tts_sec:.2f}秒 | 合計 {time.time() - t0:.2f}秒: {text}", flush=True)
         from starlette.background import BackgroundTask
         return FileResponse(
@@ -1078,7 +1146,8 @@ def api_generate_from_text(
 # 重い処理の窓口は async にしない（async 内で重い処理を直接実行すると、終わるまで
 # サーバー全体が他のリクエストに応答しなくなる。通常の def なら別スレッドで実行される）
 @api_app.post("/api/generate")
-def api_generate(audio: UploadFile = File(...), start_frame: int = Form(0), emotion: str = Form(""), ramp_in: int = Form(0)):
+def api_generate(audio: UploadFile = File(...), start_frame: int = Form(0), emotion: str = Form(""), ramp_in: int = Form(0),
+                 idle_n: int = Form(0), idle_mode: str = Form("")):
     t0 = time.time()
     temp_wav = f"/content/req_{int(time.time() * 1000)}.wav"
     with open(temp_wav, "wb") as f:
@@ -1086,7 +1155,8 @@ def api_generate(audio: UploadFile = File(...), start_frame: int = Form(0), emot
     try:
         out_mp4 = temp_wav.replace(".wav", ".mp4")
         with gpu_lock:
-            mp4_path = fast_process_pipeline(None, temp_wav, start_frame, out_mp4, emotion or None, ramp_in)
+            mp4_path = fast_process_pipeline(None, temp_wav, start_frame, out_mp4, emotion or None, ramp_in,
+                                             idle_n=idle_n, idle_mode=idle_mode)
         print(f"⚡ [ダイレクトAPI動画生成完了] ({time.time() - t0:.2f}秒)", flush=True)
         from starlette.background import BackgroundTask
         return FileResponse(mp4_path, media_type="video/mp4", filename="final_output.mp4",
@@ -1180,17 +1250,20 @@ def api_setup_emotions_start(image: UploadFile = File(...)):
     return start_setup_job(image, "emotions")
 
 # ------------------------------------------------------------------------------
-# 少しずつ伸びる待機ループ（2026-12-14 試作）
+# 少しずつ伸びる待機ループ（2026-12-14）
 #   写真を受け取ったら、LivePortrait を読み込んだまま、ふつう・表情3つを1コマずつ順番に描く（lp_stream.py）。
 #   描いたコマは JPEG でためておき、画面は /api/stream/frames で増えた分だけ受け取って、
 #   今あるコマを行って戻って再生する（コマが増えるほど動きが長くなる）。
-#   今は試しのページ用。口パク（cached_frames）にはまだつないでいない。
+#   apply=1 のときは、その写真を今のアバター（口パクの元）にする:
+#     まず送られた写真1枚で口パク → コマが描けるたびに口パクの元も増える → 全部そろったら今までと同じファイルに保存。
+#   会話の間は描くのを止める（wait_talk_quiet）。
 # ------------------------------------------------------------------------------
 STREAM_NAMES = ("idle",) + EMOTION_NAMES
 STREAM_JPEG_Q = int(os.environ.get("STREAM_JPEG_Q", "80"))
 stream_job = {"id": 0, "state": "idle", "detail": "", "t0": None, "t_first": None, "t_done": None,
-              "total": 0, "frames": {}, "sec_per_frame": None}
+              "total": 0, "frames": {}, "sec_per_frame": None, "apply": False, "talk_wait": 0.0}
 _streamer = [None]
+_stream_det = [None]
 
 def get_streamer():
     if _streamer[0] is None:
@@ -1203,7 +1276,104 @@ def get_streamer():
         torch.backends.cudnn.benchmark = bench
     return _streamer[0]
 
-def run_stream_job(job_id, img_path, duration):
+def stream_face_box(frame):
+    """口パク用の顔の位置（setup_avatar と同じ Wav2Lip の顔検出・同じ余白）。見つからなければ None"""
+    if _stream_det[0] is None:
+        import face_detection
+        _stream_det[0] = face_detection.FaceAlignment(face_detection.LandmarksType._2D, flip_input=False,
+                                                     device='cuda' if torch.cuda.is_available() else 'cpu')
+        torch.backends.cudnn.benchmark = False  # 顔検出は読み込み時にオンにする（setup_avatar と同じ理由）
+    det = _stream_det[0].get_detections_for_batch(np.array([frame]))[0]
+    if det is None:
+        return None
+    h, w = frame.shape[:2]
+    pads = [0, 10, 0, 0]
+    return [int(max(0, det[1] - pads[0])), int(min(h, det[3] + pads[1])), int(max(0, det[0] - pads[2])), int(min(w, det[2] + pads[3]))]
+
+def face_tensor_row(frame, box):
+    y1, y2, x1, x2 = box
+    face_crop = cv2.resize(frame[y1:y2, x1:x2], (img_size, img_size))
+    masked = face_crop.copy()
+    masked[img_size // 2:] = 0
+    combined = np.concatenate((masked, face_crop), axis=2) / 255.0
+    return torch.from_numpy(combined.transpose(2, 0, 1).astype(np.float32))
+
+def stream_apply_photo(photo, total, job_id):
+    """今のアバターを、送られた写真1枚に切り替える（まず写真のまま口パクできるように）。
+    口パクの元の入れ物は全部のコマの分を先に GPU に用意して、描けるたびに埋める"""
+    global cached_frames, cached_coords, cached_fps, gpu_face_tensor
+    box = stream_face_box(photo)
+    if box is None:
+        raise RuntimeError("写真から口パク用の顔が見つかりませんでした")
+    with gpu_lock:
+        cached_frames, cached_coords, gpu_face_tensor = [], [], None
+        emotion_cache.clear()
+        torch.cuda.empty_cache()
+        gpu = torch.zeros((total, 6, img_size, img_size), dtype=torch.float32, device=device)
+        gpu[0] = face_tensor_row(photo, box).to(device)
+        gpu_face_tensor = gpu
+        cached_frames, cached_coords, cached_fps = [photo], [box], 25.0
+        for emo in EMOTION_NAMES:
+            emotion_cache[emo] = {"frames": [], "gpu": torch.zeros_like(gpu)}
+        stream_avatar.update(active=True, photo=True, job=job_id)
+    if not getattr(stream_apply_photo, "warmed", False):
+        warmup_after_avatar()  # 起動したときに顔がなかったら、口パクの慣らしがまだ
+        stream_apply_photo.warmed = True
+
+def stream_add_round(k, rendered, job_id):
+    """k コマ目を描き終えた（rendered: 表情名 → BGR）。口パクの元に足す（0コマ目は写真と入れ替え）"""
+    global cached_frames
+    if stream_avatar.get("job") != job_id:
+        return  # 別の顔に替わった（今までの方式のアバター・手元からの顔の写し）
+    box = stream_face_box(rendered["idle"])
+    if box is None:  # 顔が見つからないコマは前のコマの位置を使う（setup_avatar と同じ）
+        box = cached_coords[k - 1] if k > 0 else cached_coords[0]
+    with gpu_lock:
+        if stream_avatar.get("job") != job_id:
+            return
+        if k == 0:
+            cached_frames[0] = rendered["idle"]
+            cached_coords[0] = box
+        else:
+            cached_frames.append(rendered["idle"])
+            cached_coords.append(box)
+        gpu_face_tensor[k] = face_tensor_row(rendered["idle"], box).to(device)
+        for emo in EMOTION_NAMES:
+            emotion_cache[emo]["gpu"][k] = face_tensor_row(rendered[emo], box).to(device)
+            emotion_cache[emo]["frames"].append(rendered[emo])
+        stream_avatar["photo"] = False
+
+def stream_save_avatar(fps=25.0):
+    """全部そろったら、今までの作り方（setup_avatar・build_emotion_loops）と同じファイルに保存する"""
+    def write(path, frames):
+        h, w = frames[0].shape[:2]
+        out = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*'mp4v'), fps, (w, h))
+        for f in frames:
+            out.write(f)
+        out.release()
+    BASE_LOOP_VIDEO = "/content/base_avatar_loop.mp4"
+    CACHE_FILE = "/content/base_avatar_cache.npz"
+    write(BASE_LOOP_VIDEO, cached_frames)
+    np.savez_compressed(CACHE_FILE, coords=np.array(cached_coords), fps=fps)
+    for emo in EMOTION_NAMES:
+        write(emotion_loop_path(emo), emotion_cache[emo]["frames"])
+    avatar_idle_path = make_idle_video("/content/avatar_idle.mp4")
+    try:
+        os.makedirs(DRIVE_DIR, exist_ok=True)
+        for name in ["base_avatar_loop.mp4", "base_avatar_cache.npz", "avatar_idle.mp4"] + [f"base_avatar_loop_{e}.mp4" for e in EMOTION_NAMES]:
+            src = f"{DRIVE_DIR}/{name}"
+            if os.path.exists(src):
+                base, ext = os.path.splitext(src)
+                shutil.copy(src, f"{base}_prev{ext}")
+        shutil.copy(BASE_LOOP_VIDEO, f"{DRIVE_DIR}/base_avatar_loop.mp4")
+        shutil.copy(CACHE_FILE, f"{DRIVE_DIR}/base_avatar_cache.npz")
+        shutil.copy(avatar_idle_path, f"{DRIVE_DIR}/avatar_idle.mp4")
+        for emo in EMOTION_NAMES:
+            shutil.copy(emotion_loop_path(emo), f"{DRIVE_DIR}/base_avatar_loop_{emo}.mp4")
+    except Exception as e:
+        print(f"⚠️ Drive への保存をスキップ: {e}", flush=True)
+
+def run_stream_job(job_id, img_path, duration, apply):
     import lp_stream
     J = stream_job
     try:
@@ -1217,29 +1387,45 @@ def run_stream_job(job_id, img_path, duration):
                 st.add_loop(name, lp_stream.make_template(duration, IDLE_LOOP_PAD, expression=p.get("expression"),
                                                           eye_open=p.get("eye_open", 1.0), settings=motion_settings))
         total = st.n_frames("idle")
+        if apply:
+            # 送られた写真を、描くコマと同じ大きさにして口パクの元に（LivePortrait は写真をこの大きさで扱う）
+            photo = cv2.cvtColor(st.src["img"], cv2.COLOR_RGB2BGR)
+            stream_apply_photo(photo, total, job_id)
         J.update(total=total, detail="描いています")
         frames = J["frames"]  # この写真の入れ物（新しい写真が来ると入れ物ごと替わるので、前の写真のコマが混ざらない）
         t_draw = time.time()
         for k in range(total):
+            rendered = {}
             for name in STREAM_NAMES:
+                J["talk_wait"] = round(J["talk_wait"] + wait_talk_quiet(job_id), 1)  # 会話を優先
                 if J["id"] != job_id:
                     return  # 新しい写真が来た
                 with gpu_lock:  # 会話の口パクと順番に GPU を使う
-                    f = st.render(name, k)
+                    rendered[name] = st.render(name, k)
+            if J["id"] != job_id:
+                return
+            if apply:
+                stream_add_round(k, rendered, job_id)
+            for name in STREAM_NAMES:
+                f = rendered[name]
                 # 画面に出す大きさ（口パク動画と同じ長辺 TALK_MAX_DIM）にしてから送る。通信量が約半分になる
                 h, w = f.shape[:2]
                 sc = min(TALK_MAX_DIM / max(h, w), 1.0)
                 if sc < 1.0:
                     f = cv2.resize(f, (int(w * sc) // 2 * 2, int(h * sc) // 2 * 2), interpolation=cv2.INTER_AREA)
                 ok, jpg = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, STREAM_JPEG_Q])
-                if J["id"] != job_id:
-                    return
                 frames[name].append(jpg.tobytes())
-                if J["t_first"] is None:
-                    J["t_first"] = round(time.time() - J["t0"], 2)
-            J["sec_per_frame"] = round((time.time() - t_draw) / ((k + 1) * len(STREAM_NAMES)), 3)
+            if J["t_first"] is None:
+                J["t_first"] = round(time.time() - J["t0"], 2)
+            J["sec_per_frame"] = round((time.time() - t_draw - J["talk_wait"]) / ((k + 1) * len(STREAM_NAMES)), 3)
+        if apply and stream_avatar.get("job") == job_id:
+            J["detail"] = "保存しています"
+            with gpu_lock:
+                stream_save_avatar()
+                stream_avatar.update(active=False, job=None)
         J.update(state="done", detail="全部描き終わりました", t_done=round(time.time() - J["t0"], 1))
-        print(f"✅ [少しずつ伸びる待機ループ] {total}コマ×{len(STREAM_NAMES)} 完了（最初のコマ {J['t_first']}秒、全部 {J['t_done']}秒）", flush=True)
+        print(f"✅ [少しずつ伸びる待機ループ] {total}コマ×{len(STREAM_NAMES)} 完了（最初のコマ {J['t_first']}秒、"
+              f"全部 {J['t_done']}秒、会話に譲った {J['talk_wait']}秒）", flush=True)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -1253,29 +1439,34 @@ def run_stream_job(job_id, img_path, duration):
                 pass
 
 @api_app.post("/api/stream/start")
-def api_stream_start(image: UploadFile = File(...), duration: float = Form(0)):
+def api_stream_start(image: UploadFile = File(...), duration: float = Form(0), apply: int = Form(0)):
+    """apply=1: この写真を今のアバターにする（すぐ写真のまま話し、コマが描けるにつれて動きが伸びる）"""
     img = f"/content/stream_face_{int(time.time() * 1000)}.jpg"
     with open(img, "wb") as f:
         f.write(image.file.read())
+    if apply and setup_job.get("state") == "running":
+        from fastapi import HTTPException
+        raise HTTPException(status_code=409, detail="今までの方式のアバター生成が実行中です")
     job_id = stream_job["id"] + 1
     stream_job.update(id=job_id, state="running", detail="受け取りました", t0=time.time(), t_first=None, t_done=None,
-                      total=0, sec_per_frame=None, frames={n: [] for n in STREAM_NAMES})
-    threading.Thread(target=run_stream_job, args=(job_id, img, duration or IDLE_LOOP_SEC), daemon=True).start()
+                      total=0, sec_per_frame=None, frames={n: [] for n in STREAM_NAMES}, apply=bool(apply), talk_wait=0.0)
+    threading.Thread(target=run_stream_job, args=(job_id, img, duration or IDLE_LOOP_SEC, bool(apply)), daemon=True).start()
     return {"id": job_id}
 
 @api_app.get("/api/stream/frames")
 def api_stream_frames(id: int, have: str = "", limit: int = 40):
     """have: 表情ごとに、もう持っているコマ数（STREAM_NAMES の順にカンマ区切り）。増えた分を返す。
+    id=0 なら今の仕事の様子だけ（画面を読み込み直したとき、続きから受け取るため）。
     返す形（文字に置きかえると 3割増えるので、JPEG をそのまま並べる）:
       先頭4バイト = 見出し(JSON) の長さ（ビッグエンディアン）、見出し、JPEG を表情の順・コマの順にそのまま連結。
       見出しの sizes[表情] = その表情の各 JPEG のバイト数"""
     import struct
     from fastapi.responses import Response
     J = stream_job
-    head = {"id": J["id"], "state": "replaced" if J["id"] != id else J["state"]}
+    head = {"id": J["id"], "state": "replaced" if (id and J["id"] != id) else J["state"], "apply": J["apply"]}
     body = []
-    if J["id"] == id:
-        got = [int(x) for x in have.split(",") if x.strip().isdigit()] if have else []
+    if J["id"] == id or id == 0:
+        got = [int(x) for x in have.split(",") if x.strip().isdigit()] if (have and id) else [10 ** 9] * len(STREAM_NAMES)
         sizes = {}
         for i, name in enumerate(STREAM_NAMES):
             fr = J["frames"].get(name, [])
@@ -1286,7 +1477,7 @@ def api_stream_frames(id: int, have: str = "", limit: int = 40):
         head.update(detail=J["detail"], total=J["total"], names=list(STREAM_NAMES), sizes=sizes,
                     count={n: len(J["frames"].get(n, [])) for n in STREAM_NAMES},
                     elapsed=round(time.time() - J["t0"], 1) if J["t0"] else None, t_first=J["t_first"],
-                    t_done=J["t_done"], sec_per_frame=J["sec_per_frame"])
+                    t_done=J["t_done"], sec_per_frame=J["sec_per_frame"], talk_wait=J["talk_wait"])
     hb = json.dumps(head, ensure_ascii=False).encode("utf-8")
     return Response(struct.pack(">I", len(hb)) + hb + b"".join(body), media_type="application/octet-stream")
 

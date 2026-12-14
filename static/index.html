@@ -46,6 +46,10 @@
        返事の後は感情の顔のまま少し置き、1.5秒かけて通常の顔へ戻す（急に戻ると不気味に見える） */
     .emo-idle { z-index: 1; opacity: 0; transition: opacity 1.5s ease; }
     .emo-idle.active { opacity: 1; transition: opacity 0.1s linear; }
+    /* 少しずつ伸びる待機ループ（写真を選んだ直後。届いたコマを行って戻って再生）。この間は待機動画を隠す */
+    #idleCanvas { z-index: 1; display: none; }
+    .stream-on #idleCanvas { display: block; }
+    .stream-on #idleVideo, .stream-on .emo-idle { visibility: hidden; }
     .talk-video { z-index: 2; opacity: 0; pointer-events: none; transition: opacity 0.2s ease; }
     .talk-video.active { opacity: 1; pointer-events: auto; }
     /* 区間の切り替え時は新しい動画を手前に重ねる（2枚の video を交互に使う） */
@@ -200,6 +204,7 @@
       </div>
       <input type="file" id="avatarInput" accept="image/*" style="display: none;" onchange="uploadAvatar(this)">
       <video id="idleVideo" class="avatar-video" autoplay loop muted playsinline></video>
+      <canvas id="idleCanvas" class="avatar-video" width="300" height="400"></canvas>
       <video id="talkVideo" class="avatar-video talk-video" playsinline></video>
       <video id="talkVideo2" class="avatar-video talk-video" playsinline></video>
     </div>
@@ -247,6 +252,7 @@
   <a href="/static/prep.html"><svg><use href="#i-movie"/></svg>声と顔の準備（動画1本から）</a>
   <a href="/static/persona.html"><svg><use href="#i-gear"/></svg>人格・家族の設定</a>
   <label for="avatarInput"><svg><use href="#i-photo"/></svg>写真1枚から顔を作り直す</label>
+  <a href="#" onclick="closeMenus(); startMannequin(); return false;"><svg><use href="#i-person"/></svg>マネキンから始める</a>
   <div class="item"><svg><use href="#i-voice"/></svg><select id="voiceSelect" title="声の切り替え" onchange="selectVoice(this.value)"></select></div>
   <div class="sec">GPU（口パク・学習した声）</div>
   <div class="item" style="cursor:default"><svg><use href="#i-gear"/></svg><span id="gpuText" style="flex:1;font-size:13px;color:var(--text2)">確かめています...</span>
@@ -289,6 +295,202 @@
   let replyEmotion = "normal";
   let emoFadeTimer = null;
 
+  // ====================================================
+  // 少しずつ伸びる待機ループ（2026-12-14）
+  //   写真を選ぶと、その写真がすぐ出て、そのまま話す。GPU が待機のコマを1コマ描くたびに届き、
+  //   今あるコマを行って戻って再生する（コマが増えるほど動きが長くなる）。全部そろうと前に進むループ。
+  //   話す動画は、送るときの「位置・コマ数・再生のしかた」で GPU が同じ範囲のコマから作る（idleClock）。
+  //   会話を最優先: 返事の間はコマを受け取らない（トンネルを会話に譲る。画面のコマ数も変えない）
+  // ====================================================
+  const SI_NAMES = ["idle", "happy", "calm", "sad"];
+  const SI_FPS = 25;
+  const SI = { active: false, id: 0, frames: null, pend: null, total: 800, n: 0, pos: 0, dir: 1, mode: "pp", done: false,
+               photo: null, last: null, emo: "happy", emoA: 0, emoT: 0, emoTimer: null, cache: new Map(), pending: new Set(),
+               shown: null };
+  const idleCanvas = document.getElementById("idleCanvas");
+
+  async function siStart(id, photoBlob) {
+    if (id < SI.id) return;  // 前の仕事（新しい写真を選んだ後に、開いたときの続きの受け取りが遅れて来た）
+    const photo = await createImageBitmap(photoBlob);
+    if (id < SI.id) return;
+    SI.cache.forEach(b => b.close()); SI.cache.clear(); SI.pending.clear();
+    Object.assign(SI, { active: true, id, frames: Object.fromEntries(SI_NAMES.map(n => [n, []])),
+                        pend: Object.fromEntries(SI_NAMES.map(n => [n, []])), n: 0, pos: 0, dir: 1, mode: "pp",
+                        done: false, photo, last: null, emoA: 0, emoT: 0, shown: null });
+    // 届くコマと同じ縦横比で描く（写真の比のまま。届くコマは長辺 400）
+    const sc = 400 / Math.max(photo.width, photo.height);
+    idleCanvas.width = Math.round(photo.width * sc); idleCanvas.height = Math.round(photo.height * sc);
+    document.querySelector(".avatar-viewport").classList.add("stream-on");
+    siPoll(id);
+  }
+
+  // 写真を選んだ瞬間に、その写真を出す（仕事が始まる前。届いたら siStart が引き継ぐ）
+  async function siPreview(blob) {
+    const photo = await createImageBitmap(blob);
+    const sc = 400 / Math.max(photo.width, photo.height);
+    idleCanvas.width = Math.round(photo.width * sc); idleCanvas.height = Math.round(photo.height * sc);
+    SI.active = false; SI.preview = photo;
+    idleCanvas.getContext("2d").drawImage(photo, 0, 0, idleCanvas.width, idleCanvas.height);
+    document.querySelector(".avatar-viewport").classList.add("stream-on");
+  }
+
+  // マネキンから始める: 前もって作ったマネキンの顔に替える（今の顔は控えに残る）
+  async function startMannequin() {
+    if (!confirm("今の顔を控えに残して、マネキンから始めますか？（写真を選ぶと、その人の顔になります）")) return;
+    await waitIdle();
+    const prevView = document.querySelector(".avatar-viewport").classList.contains("stream-on");
+    try {
+      const img = await fetch("/static/mannequin.jpg");
+      if (img.ok) siPreview(await img.blob());  // すぐマネキンを出す（GPU に送り終わるまで数十秒）
+      setControlsDisabled(true);
+      notice("💡 マネキンに替えています（数十秒）", 0);
+      const r = await fetch("/api/avatar/mannequin", { method: "POST" });
+      if (!r.ok) throw new Error((await r.json()).detail || "失敗しました");
+      const d = await r.json();
+      // 待機動画（前もって作ったマネキンの動き）に戻す
+      SI.active = false; SI.id = SI.id + 0.5; SI.preview = null;
+      idleVideo.src = d.idle_video_url; idleVideo.load(); await idleVideo.play().catch(() => {});
+      const sy = await (await fetch("/api/sync_idle", { method: "POST" })).json().catch(() => ({}));
+      if (sy.status === "success") setupEmotionIdle(sy.emotion_video_urls || {});
+      document.querySelector(".avatar-viewport").classList.remove("stream-on");
+      notice("✨ マネキンになりました。写真を選ぶと、その人の顔になります", 6000);
+    } catch (e) {
+      if (!prevView) document.querySelector(".avatar-viewport").classList.remove("stream-on");
+      notice("⚠️ " + e.message, 8000);
+    } finally {
+      setControlsDisabled(false);
+    }
+  }
+
+  // 画面の待機がいまどこにいるか（話す動画をここから作ってもらう）
+  function idleClock() {
+    if (!SI.active) return { idle_time: idleVideo.currentTime || 0 };
+    const n = Math.max(SI.n, 1);
+    let p = 0;
+    if (SI.mode === "loop") p = SI.pos;
+    else if (n >= 2) p = SI.dir > 0 ? SI.pos : 2 * (n - 1) - SI.pos;
+    return { idle_time: p / SI_FPS, idle_n: n, idle_mode: SI.mode };
+  }
+
+  function siApplyPending() {
+    // 返事の間に届いたコマは、返事が終わってから足す（GPU と画面のコマ数をそろえたままにする）
+    if (talkBusy()) return;
+    let moved = false;
+    for (const n of SI_NAMES) if (SI.pend[n].length) { SI.frames[n].push(...SI.pend[n]); SI.pend[n] = []; moved = true; }
+    if (!moved) return;
+    const n = Math.min(...SI_NAMES.map(x => SI.frames[x].length));
+    if (n > SI.n) SI.n = n;
+  }
+
+  async function siPoll(id) {
+    while (SI.active && SI.id === id) {
+      if (talkBusy()) { await new Promise(r => setTimeout(r, 300)); continue; }  // 会話を優先
+      let more = false;
+      try {
+        const have = SI_NAMES.map(n => SI.frames[n].length + SI.pend[n].length).join(",");
+        const r = await fetch(`/api/stream/frames?id=${id}&have=${have}&limit=40`);
+        if (!r.ok) throw new Error(r.status);
+        const buf = await r.arrayBuffer();
+        SI.polls = (SI.polls || 0) + 1;
+        const hl = new DataView(buf).getUint32(0);
+        const d = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl)));
+        if (SI.id !== id) return;
+        if (d.state === "replaced") return;
+        let off = 4 + hl;
+        for (const n of SI_NAMES) for (const sz of (d.sizes[n] || [])) {
+          SI.pend[n].push(new Blob([new Uint8Array(buf, off, sz)], { type: "image/jpeg" }));
+          off += sz;
+        }
+        siApplyPending();
+        if (d.total) SI.total = d.total;
+        more = SI_NAMES.some(n => (d.sizes[n] || []).length >= 40);
+        if (d.state === "done" && Math.min(...SI_NAMES.map(n => SI.frames[n].length + SI.pend[n].length)) >= SI.total) {
+          SI.done = true;
+          while (SI.id === id && SI_NAMES.some(n => SI.pend[n].length)) { siApplyPending(); await new Promise(r => setTimeout(r, 300)); }
+          return;
+        }
+        if (d.state === "error") { notice("⚠️ 顔の動きを作れませんでした: " + d.detail, 8000); return; }
+      } catch (e) {
+        SI.lastErr = String(e);
+        await new Promise(r => setTimeout(r, 2000));
+      }
+      await new Promise(r => setTimeout(r, more ? 0 : 400));
+    }
+  }
+
+  function siBitmap(name, i) {
+    const k = name + ":" + i;
+    if (SI.cache.has(k)) return SI.cache.get(k);
+    const blob = SI.frames[name][i];
+    if (blob && !SI.pending.has(k)) {
+      SI.pending.add(k);
+      const id = SI.id;
+      createImageBitmap(blob).then(b => { SI.pending.delete(k); if (SI.id === id) SI.cache.set(k, b); else b.close(); });
+    }
+    return null;
+  }
+
+  function siShowEmotion(emo) {
+    if (!SI_NAMES.includes(emo) || emo === "idle") return;
+    clearTimeout(SI.emoTimer);
+    SI.emo = emo; SI.emoT = 1;
+  }
+  function siHideEmotion(delayMs) {
+    clearTimeout(SI.emoTimer);
+    SI.emoTimer = setTimeout(() => { SI.emoT = 0; }, delayMs);
+  }
+
+  function siTick(now) {
+    requestAnimationFrame(siTick);
+    if (!SI.active) return;
+    const dt = SI.last == null ? 0 : Math.min((now - SI.last) / 1000, 0.25);
+    SI.last = now;
+    siApplyPending();
+    const n = SI.n;
+    if (n >= 2) {
+      if (SI.mode === "pp" && SI.done && n >= SI.total && SI.dir > 0) SI.mode = "loop";  // 全部そろった
+      SI.pos += SI.dir * dt * SI_FPS;
+      if (SI.mode === "loop") SI.pos = SI.pos % n;
+      else {
+        if (SI.pos > n - 1) { SI.pos = 2 * (n - 1) - SI.pos; SI.dir = -1; }
+        if (SI.pos < 0) { SI.pos = -SI.pos; SI.dir = 1; }
+        SI.pos = Math.max(0, Math.min(n - 1, SI.pos));
+      }
+    } else { SI.pos = 0; SI.dir = 1; }
+    // 表情: 出すときは 0.1 秒、戻すときは 1.5 秒（待機動画のときと同じ）
+    const rate = SI.emoT > SI.emoA ? dt / 0.1 : dt / 1.5;
+    SI.emoA = SI.emoT > SI.emoA ? Math.min(SI.emoT, SI.emoA + rate) : Math.max(SI.emoT, SI.emoA - rate);
+    const i = n ? Math.round(SI.pos) % n : 0;
+    for (let a = 1; a <= 4 && n; a++) {
+      const ia = SI.mode === "loop" ? (i + a) % n : Math.max(0, Math.min(n - 1, i + SI.dir * a));
+      siBitmap("idle", ia);
+      if (SI.emoA > 0 || SI.emoT > 0) siBitmap(SI.emo, ia);
+    }
+    for (const [k, b] of SI.cache) {  // 表示から遠いコマは片付ける（メモリを使いすぎないように）
+      if (Math.abs(+k.split(":")[1] - i) > 12 && b !== SI.shown) { b.close(); SI.cache.delete(k); }
+    }
+    const ctx = idleCanvas.getContext("2d");
+    const base = n ? siBitmap("idle", i) : null;
+    const img = base || SI.shown || SI.photo;  // まだほどけていなければ、前に出したコマのまま
+    if (base) SI.shown = base;
+    if (!img) return;
+    ctx.globalAlpha = 1;
+    try { ctx.drawImage(img, 0, 0, idleCanvas.width, idleCanvas.height); } catch (e) { ctx.drawImage(SI.photo, 0, 0, idleCanvas.width, idleCanvas.height); }
+    if (SI.emoA > 0 && n) {
+      const e = siBitmap(SI.emo, i);
+      if (e) { ctx.globalAlpha = SI.emoA; ctx.drawImage(e, 0, 0, idleCanvas.width, idleCanvas.height); ctx.globalAlpha = 1; }
+    }
+  }
+  requestAnimationFrame(siTick);
+
+  // 画面を開き直したとき、顔を作っている途中なら続きから
+  fetch("/api/stream/current").then(r => r.json()).then(async d => {
+    if (d.id && d.apply && d.state === "running" && !SI.active) {
+      const f = await fetch("/api/stream/face");
+      if (f.ok && !SI.active) siStart(d.id, await f.blob());
+    }
+  }).catch(() => {});
+
   function setupEmotionIdle(urls) {
     const talk = document.getElementById("talkVideo");
     for (const [emo, url] of Object.entries(urls)) {
@@ -314,6 +516,7 @@
   setInterval(syncEmotionIdle, 2000);
 
   function showEmotionIdle(emo) {
+    if (SI.active) { siShowEmotion(emo); return; }
     const v = emoIdleVideos[emo];
     if (!v) return;
     clearTimeout(emoFadeTimer);
@@ -322,6 +525,7 @@
   }
 
   function hideEmotionIdle(delayMs = 0) {
+    if (SI.active) { siHideEmotion(delayMs); }
     clearTimeout(emoFadeTimer);
     emoFadeTimer = setTimeout(() => {
       Object.values(emoIdleVideos).forEach(v => v.classList.remove("active"));
@@ -687,7 +891,7 @@
       const response = await fetch("/chat_stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...body, idle_time: idleVideo.currentTime || 0,
+        body: JSON.stringify({ ...body, ...idleClock(),
                                speaker_id: document.getElementById("speakerSelect").value || "guest" })
       });
 
@@ -735,44 +939,32 @@
 
   async function uploadAvatar(input) {
     if (!input.files || input.files.length === 0) return;
-    const file = input.files[0];
+    // 選んだファイルは先に読んでおく（送った後にもう一度読むと、読めないことがある。2026-12-14 試験で起きた）
+    const file = new Blob([await input.files[0].arrayBuffer()], { type: input.files[0].type || "image/jpeg" });
 
     const formData = new FormData();
-    formData.append("file", file);
+    formData.append("file", file, input.files[0].name || "face.jpg");
 
-    setControlsDisabled(true);
-    statusDot.className = "status-dot thinking";
-    statusText.innerText = "アバター生成中...";
-    notice("💡 新しい写真から顔を作っています（表情も作るため20〜30分かかります）", 0);
-
+    // 新しい方式（2026-12-14）: その場で写真の顔に切り替わり、写真のまま話す。待機の動きは少しずつ伸びる
+    const prevView = document.querySelector(".avatar-viewport").classList.contains("stream-on");
     try {
-      const response = await fetch("/upload_avatar", {
-        method: "POST",
-        body: formData
-      });
-
+      await waitIdle();
+      siPreview(file);  // 選んだ瞬間に写真を出す（GPU に届くまで約3秒。その間に話しかけられないよう入力は止める）
+      setControlsDisabled(true);
+      const response = await fetch("/api/avatar/stream", { method: "POST", body: formData });
       if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.detail || "生成に失敗しました");
+        let msg = "切り替えに失敗しました";
+        try { msg = (await response.json()).detail || msg; } catch (e) {}
+        throw new Error(msg);
       }
-
       const data = await response.json();
-
-      // 新しい待機動画をリロードして再生
-      idleVideo.src = data.idle_video_url;
-      idleVideo.load();
-      await idleVideo.play();
-      // 新しいアバターの感情ごとの待機動画も読み込み直す
-      fetch("/api/sync_idle", { method: "POST" }).then(r => r.json())
-        .then(d => { if (d.status === "success") setupEmotionIdle(d.emotion_video_urls || {}); })
-        .catch(() => {});
-
-      notice("✨ 新しい顔に切り替えました。話しかけてみてください");
-      statusDot.className = "status-dot";
-      statusText.innerText = "待機中";
+      await siStart(data.id, file);
+      setControlsDisabled(false);
+      notice("✨ 新しい顔に切り替えました。動きは少しずつなめらかになります（全部そろうまで約8分）", 6000);
 
     } catch (err) {
       console.error(err);
+      if (!SI.active) { SI.preview = null; if (!prevView) document.querySelector(".avatar-viewport").classList.remove("stream-on"); }
       alert(`アバター変更エラー: ${err.message}`);
       notice(`⚠️ ${err.message}`);
       statusDot.className = "status-dot";

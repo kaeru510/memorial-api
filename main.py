@@ -459,7 +459,7 @@ def read_root():
 # ====================================================
 # Colab GPU による口パク動画生成（ダイレクトAPI優先、失敗時 Gradio Client）
 # ====================================================
-def generate_video(audio_path, out_path, start_frame=0, emotion="normal", ramp_in=0):
+def generate_video(audio_path, out_path, start_frame=0, emotion="normal", ramp_in=0, view=None):
     """start_frame: ループ動画の何コマ目から合成するか（ダイレクトAPIのみ対応）"""
     global gradio_client
     t0 = time.time()
@@ -471,7 +471,7 @@ def generate_video(audio_path, out_path, start_frame=0, emotion="normal", ramp_i
             res = requests.post(
                 f"{colab_url}/api/generate",
                 files={"audio": ("output.wav", f, "audio/wav")},
-                data={"start_frame": str(int(start_frame)), "emotion": emotion, "ramp_in": str(ramp_in)},
+                data={"start_frame": str(int(start_frame)), "emotion": emotion, "ramp_in": str(ramp_in), **(view or {})},
                 headers=TUNNEL_HEADERS,
                 timeout=20
             )
@@ -632,10 +632,23 @@ def ramp_for(index, emotion):
 class ChatStreamRequest(BaseModel):
     message: str
     idle_time: float = 0.0  # 送信時点の待機動画の再生位置（秒）
+    # 少しずつ伸びる待機ループの途中（画面がキャンバスで再生しているとき）: 画面が持っているコマ数と再生のしかた。
+    # idle_mode = "pp"（行って戻る）/ "loop"（前に進むループ）/ ""（今まで通りの待機動画）。2026-12-14
+    idle_n: int = 0
+    idle_mode: str = ""
     speaker_id: str = "guest"  # 話している家族（brain/people.json の id）
     # chat = いつもの会話、greet = 開いたときにアバターからあいさつ、say = 決まった文（インタビューの質問）をそのまま読む。
     # greet と say は会話の記録に残さない（2026-12-13 企画書: 開くと話しかける・インタビューはアバターが声で質問する）
     mode: str = "chat"
+
+def clock_frame(clock, play_at):
+    """再生を始める見込みの時刻に、画面の待機がいる位置（コマ）。
+    キャンバスで再生しているとき（idle_mode あり）は伸び続ける数のまま渡し、Colab が画面と同じ数え方でコマに直す"""
+    p = round((clock["idle_time"] + (play_at - clock["t_send"])) * IDLE_FPS)
+    return p if clock.get("idle_mode") else p % IDLE_TOTAL_FRAMES
+
+def idle_view(clock):
+    return {"idle_n": str(int(clock.get("idle_n") or 0)), "idle_mode": clock.get("idle_mode") or ""}
 
 def wav_duration(wav_bytes):
     with wave.open(io.BytesIO(wav_bytes)) as w:
@@ -654,9 +667,9 @@ def render_segment(index, wav_future, clock, emotion="normal"):
     now = time.time()
     play_at = max(now + render_sec_ema, clock["prev_end"])
     clock["prev_end"] = play_at + wav_duration(wav_bytes)
-    start_frame = round((clock["idle_time"] + (play_at - clock["t_send"])) * IDLE_FPS) % IDLE_TOTAL_FRAMES
+    start_frame = clock_frame(clock, play_at)
 
-    generate_video(wav_path, mp4_path, start_frame, emotion, ramp_for(index, emotion))
+    generate_video(wav_path, mp4_path, start_frame, emotion, ramp_for(index, emotion), view=idle_view(clock))
     render_sec_ema = 0.7 * render_sec_ema + 0.3 * (time.time() - now)
     with open(mp4_path, "rb") as f:
         return f.read()
@@ -674,8 +687,14 @@ def poll_colab_tts():
     global colab_tts_ready, colab_turn_support, colab_vc_ready
     last_detail, last_vc = None, None
     uploaded_to = None  # 学習した声のモデルを送った Colab の URL（起動し直したら送り直す）
+    import colab_launch
     while True:
         vc = {}
+        try:  # 借りている GPU の様子（アプリを起動し直したときも「使っている」知らせを続ける。
+            # 画面を開いていないと知らせが止まり、Colab に GPU を返されていた。2026-12-14）
+            colab_launch.status()
+        except Exception:
+            pass
         try:
             url = fetch_latest_colab_url()
             res = requests.get(f"{url}/api/tts_status", headers=TUNNEL_HEADERS, timeout=5)
@@ -752,6 +771,14 @@ avatar_pack.init(get_url=fetch_latest_colab_url, headers=TUNNEL_HEADERS, vc_dir=
                  sync_idle=lambda: sync_idle_video())  # 下で定義
 app.include_router(avatar_pack.router)
 
+# 顔がまだ1つもない（はじめて使う）ときは、マネキンから始める（Colab には見回りが送る）
+if not os.path.exists(FACE_IMG_PATH) and not os.path.isdir(avatar_pack.COPY_DIR):
+    _mq = os.path.join(BASE_DIR, "voice_data", "mannequin")
+    if os.path.isdir(os.path.join(_mq, "pack")):
+        shutil.copytree(os.path.join(_mq, "pack"), avatar_pack.COPY_DIR)
+        shutil.copy(os.path.join(_mq, "mannequin.jpg"), FACE_IMG_PATH)
+        print("🧑‍🎨 顔がまだないので、マネキンから始めます")
+
 remote_executor = ThreadPoolExecutor(max_workers=4)  # 区間を並行して Colab に依頼する
 
 def render_segment_remote(index, text, clock, emotion="normal"):
@@ -761,7 +788,7 @@ def render_segment_remote(index, text, clock, emotion="normal"):
     now = time.time()
     # 開始コマは区間0のみ使われる（以降は Colab 側で前区間の終了コマから連結）
     play_at = now + remote_sec_ema
-    start_frame = round((clock["idle_time"] + (play_at - clock["t_send"])) * IDLE_FPS) % IDLE_TOTAL_FRAMES
+    start_frame = clock_frame(clock, play_at)
     try:
         res = requests.post(
             f"{fetch_latest_colab_url()}/api/generate_from_text",
@@ -769,7 +796,7 @@ def render_segment_remote(index, text, clock, emotion="normal"):
                   "intonation": str(current_style_strength),
                   "pre_silence": str(SEG_SILENCE), "post_silence": str(SEG_SILENCE),
                   "start_frame": str(start_frame), "turn_id": clock["turn_id"], "seg_index": str(index),
-                  "ramp_in": str(ramp_for(index, emotion))},
+                  "ramp_in": str(ramp_for(index, emotion)), **idle_view(clock)},
             headers=TUNNEL_HEADERS,
             timeout=20
         )
@@ -812,7 +839,7 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
     global remote_sec_ema
     now = time.time()
     play_at = now + remote_sec_ema
-    start_frame = round((clock["idle_time"] + (play_at - clock["t_send"])) * IDLE_FPS) % IDLE_TOTAL_FRAMES
+    start_frame = clock_frame(clock, play_at)
     tm = seg.setdefault("timing", {})  # 時間の内訳（質問が届いてからの秒）。最初の動画までの時間を調べるため
     tm["post"] = round(now - clock["t_send"], 3)
     tm["wav_bytes"] = len(seg["wav"])
@@ -822,7 +849,7 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
             files={"audio": (f"seg_{index}.wav", seg["wav"], "audio/wav")},
             data={"start_frame": str(start_frame), "turn_id": clock["turn_id"], "seg_index": str(index),
                   "ctx_sec": f"{seg['ctx_sec']:.4f}", "la_sec": f"{seg['la_sec']:.4f}",
-                  "emotion": emotion, "ramp_in": str(ramp_for(index, emotion))},
+                  "emotion": emotion, "ramp_in": str(ramp_for(index, emotion)), **idle_view(clock)},
             headers=TUNNEL_HEADERS, timeout=20)
         res.raise_for_status()
         elapsed = time.time() - now
@@ -850,7 +877,7 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
 def live_vc_stream(req, person_id, t_send):
     """Gemini 4 Live の返事を、かたまりごとに 声変換→口パク して NDJSON で返す（chat_stream の live_vc 版）"""
     total_start = time.time()
-    clock = {"t_send": t_send, "idle_time": req.idle_time, "prev_end": 0.0, "turn_id": secrets.token_hex(6)}
+    clock = {"t_send": t_send, "idle_time": req.idle_time, "idle_n": req.idle_n, "idle_mode": req.idle_mode, "prev_end": 0.0, "turn_id": secrets.token_hex(6)}
     # あいさつは会えたうれしさの顔で（依頼の文から判定すると normal になった）
     emotion_future = emotion_executor.submit(lambda: "happy") if req.mode == "greet" else \
         emotion_executor.submit(classify_emotion, req.message)
@@ -917,7 +944,7 @@ def live_vc_stream(req, person_id, t_send):
 def say_vc_stream(req, t_send):
     """決まった文（インタビューの質問）を、文字どおりに 手元の音声合成 → 学習した声に変換 → 口パク。
     Live に「そのまま読んで」と頼むと 5回中2回は前置きを付けたり黙ったりした（2026-12-13）ので、Live を通さない"""
-    clock = {"t_send": t_send, "idle_time": req.idle_time, "prev_end": 0.0, "turn_id": secrets.token_hex(6)}
+    clock = {"t_send": t_send, "idle_time": req.idle_time, "idle_n": req.idle_n, "idle_mode": req.idle_mode, "prev_end": 0.0, "turn_id": secrets.token_hex(6)}
 
     def make(i, text):
         wav = synthesize_speech(text, 30, SEG_SILENCE, SEG_SILENCE)
@@ -983,7 +1010,7 @@ def chat_stream(req: ChatStreamRequest):
         print(f"👤 ユーザー発言: {req.message}")
         print("=" * 50)
 
-        clock = {"t_send": t_send, "idle_time": req.idle_time, "prev_end": 0.0,
+        clock = {"t_send": t_send, "idle_time": req.idle_time, "idle_n": req.idle_n, "idle_mode": req.idle_mode, "prev_end": 0.0,
                  "turn_id": secrets.token_hex(6)}
         jobs = []
         reply_emotion = None  # 1回の返事は1つの感情で統一（声と顔が途中で変わると分かりにくい）
@@ -1487,6 +1514,110 @@ def stream_frames(id: int, have: str = "", limit: int = 40):
                        headers=TUNNEL_HEADERS, timeout=60)
     res.raise_for_status()
     return Response(res.content, media_type="application/octet-stream")
+
+@app.post("/api/avatar/stream")
+def avatar_stream(file: UploadFile = File(...)):
+    """写真を今のアバターにする（新しい方式。2026-12-14）: その場で写真のまま話し、待機の動きは少しずつ伸びる。
+    今までの /upload_avatar（約13分待ってから切り替え）の代わり"""
+    url = fetch_latest_colab_url()
+    if not url:
+        raise HTTPException(503, "GPU（Colab）につながっていません")
+    content = file.file.read()
+    if os.path.exists(FACE_IMG_PATH):  # 前の顔写真は控えておく
+        bdir = os.path.join(BASE_DIR, "voice_data", "avatar_backups")
+        os.makedirs(bdir, exist_ok=True)
+        shutil.copy(FACE_IMG_PATH, os.path.join(bdir, f"face_{time.strftime('%Y%m%d_%H%M%S')}.jpg"))
+    res = requests.post(f"{url}/api/stream/start", files={"image": ("face.jpg", content, "image/jpeg")},
+                        data={"apply": "1"}, headers=TUNNEL_HEADERS, timeout=60)
+    if not res.ok:
+        raise HTTPException(res.status_code, res.text[:300])
+    with open(FACE_IMG_PATH, "wb") as f:
+        f.write(content)
+    # 前の顔の写しは消す（見回りが古い顔を Colab に送り返さないように）。新しい顔の写しは、
+    # 全部描き終わって Colab が「作り直し中」でなくなったら、見回り（avatar_pack.check_colab）が受け取る
+    if os.path.isdir(avatar_pack.COPY_DIR):  # 消さずに控えへ移す（前の顔に戻せるように）
+        shutil.move(avatar_pack.COPY_DIR, os.path.join(BASE_DIR, "voice_data", "avatar_backups",
+                                                       f"avatar_colab_{time.strftime('%Y%m%d_%H%M%S')}"))
+    job_id = res.json()["id"]
+    threading.Thread(target=_wait_stream_done, args=(job_id,), daemon=True).start()
+    print(f"📷 新しい顔: 写真のまま話し始め、待機の動きを少しずつ描きます（仕事 {job_id}）")
+    return {"id": job_id}
+
+MANNEQUIN_DIR = os.path.join(BASE_DIR, "voice_data", "mannequin")
+MANNEQUIN_PACK = os.path.join(MANNEQUIN_DIR, "pack")  # 前もって作ったマネキンの顔（口パクの元・表情・顔の位置）
+
+def _backup_current_face():
+    bdir = os.path.join(BASE_DIR, "voice_data", "avatar_backups")
+    os.makedirs(bdir, exist_ok=True)
+    ts = time.strftime('%Y%m%d_%H%M%S')
+    if os.path.exists(FACE_IMG_PATH):
+        shutil.copy(FACE_IMG_PATH, os.path.join(bdir, f"face_{ts}.jpg"))
+    if os.path.isdir(avatar_pack.COPY_DIR):
+        shutil.move(avatar_pack.COPY_DIR, os.path.join(bdir, f"avatar_colab_{ts}"))
+
+def install_face_pack(pack_dir, face_img, push=True):
+    """前もって作った顔（pack_dir: 顔の写しと同じ中身）を今の顔にする。今の顔は控えへ。
+    push: Colab につながっていれば送って、待機動画もそろえる（数十秒）"""
+    with avatar_pack.busy():
+        _backup_current_face()
+        shutil.copytree(pack_dir, avatar_pack.COPY_DIR)
+        shutil.copy(face_img, FACE_IMG_PATH)
+        url = fetch_latest_colab_url() if push else None
+        if url:
+            avatar_pack.push_copy(url)
+            sync_idle_video()
+
+@app.post("/api/avatar/mannequin")
+def avatar_mannequin():
+    """マネキンから始める（2026-12-14 企画書: 最初はマネキンが話し、写真を選ぶとその人の顔になる）"""
+    if not os.path.isdir(MANNEQUIN_PACK):
+        raise HTTPException(404, "マネキンの顔がまだ作られていません")
+    t0 = time.time()
+    try:
+        install_face_pack(MANNEQUIN_PACK, os.path.join(MANNEQUIN_DIR, "mannequin.jpg"))
+    except Exception as e:
+        raise HTTPException(500, f"マネキンに切り替えられませんでした: {e}")
+    print(f"🧑‍🎨 マネキンに切り替えました（{time.time() - t0:.1f}秒）")
+    return {"status": "success", "elapsed": round(time.time() - t0, 1), "idle_video_url": f"/static/avatar_idle.mp4?t={int(time.time())}"}
+
+def _stream_head(url, job_id):
+    import struct
+    r = requests.get(f"{url}/api/stream/frames", params={"id": job_id, "have": "999999,999999,999999,999999"},
+                     headers=TUNNEL_HEADERS, timeout=30)
+    r.raise_for_status()
+    n = struct.unpack(">I", r.content[:4])[0]
+    return json.loads(r.content[4:4 + n].decode("utf-8"))
+
+def _wait_stream_done(job_id):
+    """全部描き終わったら、ページを開き直したときの待機動画（static/avatar_idle*.mp4）を新しい顔にする"""
+    while True:
+        time.sleep(15)
+        try:
+            h = _stream_head(fetch_latest_colab_url(), job_id)
+        except Exception:
+            continue
+        if h.get("state") in ("replaced", "error"):
+            print(f"ℹ️ 少しずつ伸びる待機ループ（仕事 {job_id}）: {h.get('state')} {h.get('detail', '')}")
+            return
+        if h.get("state") == "done":
+            try:
+                sync_idle_video()
+                print(f"✨ 新しい顔の待機動画がそろいました（{h.get('t_done')}秒、会話に譲った {h.get('talk_wait')}秒）")
+            except Exception as e:
+                print(f"ℹ️ 待機動画の同期スキップ: {e}")
+            return
+
+@app.get("/api/stream/current")
+def stream_current():
+    """画面を開いたとき、少しずつ伸びる待機ループで顔を作っている途中なら、その仕事を教える（続きから受け取る）"""
+    url = fetch_latest_colab_url()
+    if not url:
+        return {"id": 0}
+    try:
+        h = _stream_head(url, 0)
+    except Exception:
+        return {"id": 0}
+    return {"id": h.get("id", 0), "state": h.get("state"), "apply": h.get("apply"), "total": h.get("total")}
 
 @app.get("/api/stream/face")
 def stream_face():
