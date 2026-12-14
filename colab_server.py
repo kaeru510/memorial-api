@@ -1179,6 +1179,117 @@ def api_setup_emotions_start(image: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="先に通常のアバターを生成してください")
     return start_setup_job(image, "emotions")
 
+# ------------------------------------------------------------------------------
+# 少しずつ伸びる待機ループ（2026-12-14 試作）
+#   写真を受け取ったら、LivePortrait を読み込んだまま、ふつう・表情3つを1コマずつ順番に描く（lp_stream.py）。
+#   描いたコマは JPEG でためておき、画面は /api/stream/frames で増えた分だけ受け取って、
+#   今あるコマを行って戻って再生する（コマが増えるほど動きが長くなる）。
+#   今は試しのページ用。口パク（cached_frames）にはまだつないでいない。
+# ------------------------------------------------------------------------------
+STREAM_NAMES = ("idle",) + EMOTION_NAMES
+STREAM_JPEG_Q = int(os.environ.get("STREAM_JPEG_Q", "80"))
+stream_job = {"id": 0, "state": "idle", "detail": "", "t0": None, "t_first": None, "t_done": None,
+              "total": 0, "frames": {}, "sec_per_frame": None}
+_streamer = [None]
+
+def get_streamer():
+    if _streamer[0] is None:
+        sys.path.insert(0, "/content/memorial-api")
+        import lp_stream
+        bench = torch.backends.cudnn.benchmark
+        _streamer[0] = lp_stream.Streamer(LIVEPORTRAIT_DIR, eye_retargeting=motion_settings.get("eye_retargeting"),
+                                          pad=IDLE_LOOP_PAD)
+        # LivePortrait は読み込み時に cudnn.benchmark をオンにする。口パクが遅くなるので元に戻す（setup_avatar と同じ理由）
+        torch.backends.cudnn.benchmark = bench
+    return _streamer[0]
+
+def run_stream_job(job_id, img_path, duration):
+    import lp_stream
+    J = stream_job
+    try:
+        J["detail"] = "顔を動かすモデルを読み込み中"
+        st = get_streamer()
+        J["detail"] = "写真の顔を調べています"
+        with gpu_lock:
+            st.set_source(img_path)
+            for name in STREAM_NAMES:
+                p = {} if name == "idle" else emotion_presets[name]
+                st.add_loop(name, lp_stream.make_template(duration, IDLE_LOOP_PAD, expression=p.get("expression"),
+                                                          eye_open=p.get("eye_open", 1.0), settings=motion_settings))
+        total = st.n_frames("idle")
+        J.update(total=total, detail="描いています")
+        frames = J["frames"]  # この写真の入れ物（新しい写真が来ると入れ物ごと替わるので、前の写真のコマが混ざらない）
+        t_draw = time.time()
+        for k in range(total):
+            for name in STREAM_NAMES:
+                if J["id"] != job_id:
+                    return  # 新しい写真が来た
+                with gpu_lock:  # 会話の口パクと順番に GPU を使う
+                    f = st.render(name, k)
+                # 画面に出す大きさ（口パク動画と同じ長辺 TALK_MAX_DIM）にしてから送る。通信量が約半分になる
+                h, w = f.shape[:2]
+                sc = min(TALK_MAX_DIM / max(h, w), 1.0)
+                if sc < 1.0:
+                    f = cv2.resize(f, (int(w * sc) // 2 * 2, int(h * sc) // 2 * 2), interpolation=cv2.INTER_AREA)
+                ok, jpg = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, STREAM_JPEG_Q])
+                if J["id"] != job_id:
+                    return
+                frames[name].append(jpg.tobytes())
+                if J["t_first"] is None:
+                    J["t_first"] = round(time.time() - J["t0"], 2)
+            J["sec_per_frame"] = round((time.time() - t_draw) / ((k + 1) * len(STREAM_NAMES)), 3)
+        J.update(state="done", detail="全部描き終わりました", t_done=round(time.time() - J["t0"], 1))
+        print(f"✅ [少しずつ伸びる待機ループ] {total}コマ×{len(STREAM_NAMES)} 完了（最初のコマ {J['t_first']}秒、全部 {J['t_done']}秒）", flush=True)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        if J["id"] == job_id:
+            J.update(state="error", detail=f"{type(e).__name__}: {e}")
+    finally:
+        if os.path.exists(img_path):
+            try:
+                os.remove(img_path)
+            except Exception:
+                pass
+
+@api_app.post("/api/stream/start")
+def api_stream_start(image: UploadFile = File(...), duration: float = Form(0)):
+    img = f"/content/stream_face_{int(time.time() * 1000)}.jpg"
+    with open(img, "wb") as f:
+        f.write(image.file.read())
+    job_id = stream_job["id"] + 1
+    stream_job.update(id=job_id, state="running", detail="受け取りました", t0=time.time(), t_first=None, t_done=None,
+                      total=0, sec_per_frame=None, frames={n: [] for n in STREAM_NAMES})
+    threading.Thread(target=run_stream_job, args=(job_id, img, duration or IDLE_LOOP_SEC), daemon=True).start()
+    return {"id": job_id}
+
+@api_app.get("/api/stream/frames")
+def api_stream_frames(id: int, have: str = "", limit: int = 40):
+    """have: 表情ごとに、もう持っているコマ数（STREAM_NAMES の順にカンマ区切り）。増えた分を返す。
+    返す形（文字に置きかえると 3割増えるので、JPEG をそのまま並べる）:
+      先頭4バイト = 見出し(JSON) の長さ（ビッグエンディアン）、見出し、JPEG を表情の順・コマの順にそのまま連結。
+      見出しの sizes[表情] = その表情の各 JPEG のバイト数"""
+    import struct
+    from fastapi.responses import Response
+    J = stream_job
+    head = {"id": J["id"], "state": "replaced" if J["id"] != id else J["state"]}
+    body = []
+    if J["id"] == id:
+        got = [int(x) for x in have.split(",") if x.strip().isdigit()] if have else []
+        sizes = {}
+        for i, name in enumerate(STREAM_NAMES):
+            fr = J["frames"].get(name, [])
+            start = got[i] if i < len(got) else 0
+            part = fr[start:start + max(1, min(limit, 200))]
+            sizes[name] = [len(b) for b in part]
+            body += part
+        head.update(detail=J["detail"], total=J["total"], names=list(STREAM_NAMES), sizes=sizes,
+                    count={n: len(J["frames"].get(n, [])) for n in STREAM_NAMES},
+                    elapsed=round(time.time() - J["t0"], 1) if J["t0"] else None, t_first=J["t_first"],
+                    t_done=J["t_done"], sec_per_frame=J["sec_per_frame"])
+    hb = json.dumps(head, ensure_ascii=False).encode("utf-8")
+    return Response(struct.pack(">I", len(hb)) + hb + b"".join(body), media_type="application/octet-stream")
+
 @api_app.get("/api/emotion_presets")
 def api_get_emotion_presets():
     return emotion_presets

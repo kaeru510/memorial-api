@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>少しずつ伸びる待機ループ（試し）</title>
+<style>
+  :root { --bg:#131314; --surface:#1e1f20; --surface2:#282a2c; --text:#e3e3e3; --text2:#c4c7c5; --text3:#8e918f; --accent:#a8c7fa; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family: "Google Sans", "Noto Sans JP", system-ui, sans-serif; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 18px; font-weight: 500; margin: 4px 0 12px; }
+  .row { display:flex; gap:16px; flex-wrap: wrap; align-items: flex-start; }
+  .main { flex: 1 1 360px; }
+  .side { flex: 1 1 320px; }
+  canvas.big { width: 100%; max-width: 420px; aspect-ratio: 420/560; background: var(--surface); border-radius: 20px; display:block; }
+  .grid { display:grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px; max-width: 420px; }
+  .cell { text-align:center; font-size: 12px; color: var(--text2); cursor: pointer; }
+  .cell canvas { width:100%; aspect-ratio: 420/560; background: var(--surface); border-radius: 10px; display:block; border: 2px solid transparent; }
+  .cell.sel canvas { border-color: var(--accent); }
+  .btns { display:flex; gap:8px; flex-wrap: wrap; margin-bottom: 12px; }
+  button, label.btn { background: var(--surface2); color: var(--text); border: 0; border-radius: 20px; padding: 10px 16px; font-size: 14px; cursor: pointer; }
+  button.primary { background: var(--accent); color: #062e6f; }
+  .stat { background: var(--surface); border-radius: 16px; padding: 12px 16px; font-size: 14px; line-height: 1.8; }
+  .stat b { color: var(--accent); font-weight: 500; }
+  .bar { height: 6px; background: var(--surface2); border-radius: 3px; overflow: hidden; margin: 6px 0 10px; }
+  .bar div { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 10px; }
+  td, th { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--surface2); color: var(--text2); font-weight: 400; }
+  .note { color: var(--text3); font-size: 12px; margin-top: 10px; line-height: 1.6; }
+  input[type=file] { display:none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>少しずつ伸びる待機ループ（試し）</h1>
+  <div class="btns">
+    <button class="primary" onclick="startWithCurrent()">今の顔写真で試す</button>
+    <label class="btn" for="file">写真を選んで試す</label>
+    <input type="file" id="file" accept="image/*" onchange="startWithFile(this.files[0])">
+  </div>
+  <div class="row">
+    <div class="main">
+      <canvas class="big" id="big" width="420" height="560"></canvas>
+      <div class="grid" id="grid"></div>
+    </div>
+    <div class="side">
+      <div class="stat">
+        <div id="state">写真を送ると始まります</div>
+        <div class="bar"><div id="bar"></div></div>
+        送ってから <b id="elapsed">-</b> 秒<br>
+        最初の動くコマまで <b id="first">-</b> 秒<br>
+        動きの長さ <b id="len">-</b> 秒 ／ 32 秒<br>
+        1コマを描く時間 <b id="spf">-</b> 秒<br>
+        再生 <b id="mode">-</b><br>
+        受け取り <b id="net">-</b>
+        <table><thead><tr><th>動きの長さ</th><th>届いた時刻（送ってから）</th></tr></thead><tbody id="marks"></tbody></table>
+      </div>
+      <div class="note">
+        GPU が1コマ描くたびに届き、今あるコマを行って戻って再生します。全部そろったら、前に進むだけのループに替わります。<br>
+        下の4つは同じコマ番号で同時に動いています。押すと大きい画面がその表情に替わります（頭の位置は替わりません）。
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+const NAMES = ["idle", "happy", "calm", "sad"];
+const LABEL = { idle: "ふつう", happy: "うれしい", calm: "おだやか", sad: "かなしい" };
+const FPS = 25;
+const LIMIT = 40;  // 一度に受け取る数（表情ごと）
+const MARKS = [0.04, 0.5, 1, 2, 3, 5, 10, 20, 32];  // 動きの長さ（秒）がここに届いた時刻を記録
+let job = null;        // {id, t0, frames:{name:[Blob]}, total, done, photo:ImageBitmap}
+let sel = "idle";
+let pos = 0, dir = 1, last = null, forwardLoop = false;
+const cache = new Map();   // "name:i" -> ImageBitmap（表示するあたりだけ）
+const pending = new Set();
+
+const grid = document.getElementById("grid");
+const small = {};
+for (const n of NAMES) {
+  const d = document.createElement("div");
+  d.className = "cell" + (n === sel ? " sel" : "");
+  d.innerHTML = `<canvas width="210" height="280"></canvas>${LABEL[n]}`;
+  d.onclick = () => { sel = n; document.querySelectorAll(".cell").forEach(c => c.classList.remove("sel")); d.classList.add("sel"); };
+  grid.appendChild(d);
+  small[n] = d.querySelector("canvas");
+}
+const big = document.getElementById("big");
+
+async function startWithCurrent() {
+  const r = await fetch("/api/stream/face");
+  if (!r.ok) { alert("顔写真がありません"); return; }
+  start(await r.blob());
+}
+function startWithFile(f) { if (f) start(f); }
+
+async function start(blob) {
+  const photo = await createImageBitmap(blob);
+  cache.clear(); pending.clear();
+  pos = 0; dir = 1; forwardLoop = false;
+  job = { id: null, t0: performance.now(), frames: Object.fromEntries(NAMES.map(n => [n, []])), total: 800, done: false, photo, marks: [] };
+  document.getElementById("marks").innerHTML = "";
+  document.getElementById("state").textContent = "送っています";
+  const fd = new FormData();
+  fd.append("image", blob, "face.jpg");
+  const r = await fetch("/api/stream/start", { method: "POST", body: fd });
+  if (!r.ok) { document.getElementById("state").textContent = "始められませんでした: " + (await r.text()); return; }
+  job.id = (await r.json()).id;
+  poll(job);
+}
+
+async function poll(j) {
+  while (job === j) {
+    let more = false;
+    try {
+      const have = NAMES.map(n => j.frames[n].length).join(",");
+      const t1 = performance.now();
+      const r = await fetch(`/api/stream/frames?id=${j.id}&have=${have}&limit=${LIMIT}`);
+      if (!r.ok) throw new Error(await r.text());
+      const buf = await r.arrayBuffer();
+      // 先頭4バイト = 見出しの長さ、見出し(JSON)、JPEG をそのまま並べたもの
+      const hl = new DataView(buf).getUint32(0);
+      const d = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 4, hl)));
+      if (job !== j) return;
+      if (d.state === "replaced") { document.getElementById("state").textContent = "別の写真で始まりました"; return; }
+      let off = 4 + hl, got = 0;
+      for (const n of NAMES) for (const sz of (d.sizes[n] || [])) {
+        j.frames[n].push(new Blob([new Uint8Array(buf, off, sz)], { type: "image/jpeg" }));
+        off += sz; got++;
+      }
+      j.bytes = (j.bytes || 0) + buf.byteLength;
+      if (got) document.getElementById("net").textContent =
+        `${(buf.byteLength / Math.max(got, 1) / 1024).toFixed(1)} KB/コマ、${((performance.now() - t1) / 1000).toFixed(2)} 秒で ${got} コマ`;
+      if (d.total) j.total = d.total;
+      more = NAMES.some(n => (d.sizes[n] || []).length >= LIMIT);
+      const have2 = Math.min(...NAMES.map(n => j.frames[n].length));
+      const sec = (performance.now() - j.t0) / 1000;
+      if (have2 >= 1 && j.tFirst == null) j.tFirst = sec;
+      for (const m of MARKS) if (have2 >= Math.round(m * FPS) && !j.marks.includes(m)) {
+        j.marks.push(m);
+        document.getElementById("marks").insertAdjacentHTML("beforeend", `<tr><td>${m < 0.1 ? "最初の1コマ" : m + " 秒"}</td><td>${sec.toFixed(1)} 秒</td></tr>`);
+      }
+      document.getElementById("state").textContent = d.state === "error" ? "止まりました: " + d.detail : d.detail;
+      document.getElementById("first").textContent = j.tFirst != null ? j.tFirst.toFixed(1) : "-";
+      document.getElementById("spf").textContent = d.sec_per_frame ?? "-";
+      if (d.state === "done" && have2 >= j.total) { j.done = true; return; }
+      if (d.state === "error") return;
+    } catch (e) {
+      document.getElementById("state").textContent = "受け取りに失敗（やり直します）: " + e;
+    }
+    await new Promise(r => setTimeout(r, more ? 0 : 300));
+  }
+}
+
+function bitmap(n, i) {
+  const k = n + ":" + i;
+  if (cache.has(k)) return cache.get(k);
+  if (!pending.has(k) && job && job.frames[n][i]) {
+    pending.add(k);
+    const j = job;
+    createImageBitmap(j.frames[n][i]).then(b => { pending.delete(k); if (job === j) cache.set(k, b); });
+  }
+  return null;
+}
+function trimCache(i) {
+  for (const [k, b] of cache) {
+    const idx = +k.split(":")[1];
+    if (Math.abs(idx - i) > 12) { b.close(); cache.delete(k); }
+  }
+}
+const lastDrawn = {};
+function draw(canvas, n, i) {
+  const b = job && job.frames[n].length ? bitmap(n, i) : null;
+  const img = b || (lastDrawn[canvas.id || n + canvas.width] ?? (job && job.photo));
+  if (!img) return;
+  if (b) lastDrawn[canvas.id || n + canvas.width] = b;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+}
+
+function tick(now) {
+  requestAnimationFrame(tick);
+  if (!job) return;
+  const dt = last == null ? 0 : (now - last) / 1000;
+  last = now;
+  const n = Math.min(...NAMES.map(x => job.frames[x].length));
+  if (n >= 2) {
+    if (job.done && n >= job.total && dir > 0) forwardLoop = true;
+    pos += dir * dt * FPS;
+    if (forwardLoop) {
+      pos = pos % n;
+    } else {
+      if (pos > n - 1) { pos = 2 * (n - 1) - pos; dir = -1; }
+      if (pos < 0) { pos = -pos; dir = 1; }
+      pos = Math.max(0, Math.min(n - 1, pos));
+    }
+  } else pos = 0;
+  const i = Math.round(pos) % Math.max(n, 1);
+  // 先の数コマを用意しておく
+  for (let a = 1; a <= 4; a++) {
+    const ia = forwardLoop ? (i + a) % n : Math.max(0, Math.min(n - 1, i + dir * a));
+    for (const x of NAMES) bitmap(x, ia);
+  }
+  trimCache(i);
+  draw(big, sel, i);
+  for (const x of NAMES) draw(small[x], x, i);
+  const sec = (performance.now() - job.t0) / 1000;
+  document.getElementById("elapsed").textContent = sec.toFixed(1);
+  document.getElementById("len").textContent = (n / FPS).toFixed(2);
+  document.getElementById("bar").style.width = (100 * n / job.total) + "%";
+  document.getElementById("mode").textContent = n < 2 ? "写真のまま" : forwardLoop ? "前に進むループ（完成）" : `行って戻る（${i + 1} / ${n} コマ目）`;
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

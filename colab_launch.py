@@ -23,7 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME_ID = os.environ.get("COLAB_RUNTIME_ID", "memorial-app")
 ACCEL = os.environ.get("COLAB_ACCELERATOR", "T4")
 # Colab で動くファイル（手元の版を送る）
-COLAB_FILES = ["colab_server.py", "vc_live.py", "vc_service.py"]
+COLAB_FILES = ["colab_server.py", "vc_live.py", "vc_service.py", "lp_stream.py"]
 GCLOUD = os.path.expandvars(r"%LOCALAPPDATA%\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd")
 
 state = {"state": "idle", "detail": "", "runtime": None}

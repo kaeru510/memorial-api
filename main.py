@@ -1460,6 +1460,44 @@ def api_reset_memory(pid: str):
 
 
 # ====================================================
+# 少しずつ伸びる待機ループ（試しのページ /static/stream_test.html 用。2026-12-14）
+# ====================================================
+@app.post("/api/stream/start")
+def stream_start(image: UploadFile = File(...), duration: float = Form(0)):
+    url = fetch_latest_colab_url()
+    if not url:
+        raise HTTPException(503, "GPU（Colab）につながっていません")
+    res = requests.post(f"{url}/api/stream/start", files={"image": ("face.jpg", image.file.read(), "image/jpeg")},
+                        data={"duration": str(duration)}, headers=TUNNEL_HEADERS, timeout=60)
+    res.raise_for_status()
+    return res.json()
+
+_stream_url = {"url": None, "t": 0.0}
+
+@app.get("/api/stream/frames")
+def stream_frames(id: int, have: str = "", limit: int = 40):
+    """Colab の返事（見出し＋JPEG を並べたもの）をそのまま渡す。URL の確かめ（ntfy）は 30 秒に1回だけ"""
+    from fastapi.responses import Response
+    if not _stream_url["url"] or time.time() - _stream_url["t"] > 30:
+        _stream_url.update(url=fetch_latest_colab_url(), t=time.time())
+    url = _stream_url["url"]
+    if not url:
+        raise HTTPException(503, "GPU（Colab）につながっていません")
+    res = requests.get(f"{url}/api/stream/frames", params={"id": id, "have": have, "limit": limit},
+                       headers=TUNNEL_HEADERS, timeout=60)
+    res.raise_for_status()
+    return Response(res.content, media_type="application/octet-stream")
+
+@app.get("/api/stream/face")
+def stream_face():
+    """試しのページの「今の顔写真で試す」用"""
+    for p in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "face.jpg"),):
+        if os.path.exists(p):
+            return FileResponse(p, media_type="image/jpeg")
+    raise HTTPException(404, "顔写真がありません")
+
+
+# ====================================================
 # Colab URL 取得・手動設定エンドポイント
 # ====================================================
 class SetUrlRequest(BaseModel):
