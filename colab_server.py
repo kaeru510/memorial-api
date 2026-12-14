@@ -223,6 +223,14 @@ def reload_avatar_cache(loop_video_path="/content/base_avatar_loop.mp4", cache_f
         print("ℹ️ キャッシュファイルが未生成です。setup_avatar を実行して生成してください。")
         return False
 
+    # 前の顔を先に片付ける（持ったまま新しい顔を読むと、一時的に顔2つ分のメモリが要り、
+    # Colab のメモリ不足でアプリごと止められた。2026-12-14）
+    import gc
+    cached_frames, cached_coords, gpu_face_tensor = [], [], None
+    emotion_cache.clear()
+    gc.collect()
+    torch.cuda.empty_cache()
+
     cache_data = np.load(cache_file_path)
     cached_coords = cache_data["coords"]
     cached_fps = float(cache_data["fps"])
@@ -243,15 +251,16 @@ def reload_avatar_cache(loop_video_path="/content/base_avatar_loop.mp4", cache_f
     return True
 
 def precompute_face_tensor(frames, coords):
-    """Wav2Lip 入力用の顔切り抜き（下半分マスク＋参照）を全フレーム分 GPU に展開"""
-    precomputed_imgs = []
-    for f, (y1, y2, x1, x2) in zip(frames, coords):
+    """Wav2Lip 入力用の顔切り抜き（下半分マスク＋参照）を全フレーム分 GPU に展開。
+    途中の値は float32 で1コマずつ入れ物に入れる（float64 の一覧にまとめると1本で約0.7GB 使い、メモリ不足の元だった）"""
+    out = torch.empty((len(frames), 6, img_size, img_size), dtype=torch.float32)
+    for i, (f, (y1, y2, x1, x2)) in enumerate(zip(frames, coords)):
         face_crop = cv2.resize(f[y1:y2, x1:x2], (img_size, img_size))
         face_crop_masked = face_crop.copy()
         face_crop_masked[img_size // 2 :] = 0
-        combined = np.concatenate((face_crop_masked, face_crop), axis=2) / 255.0
-        precomputed_imgs.append(combined.transpose(2, 0, 1))
-    return torch.FloatTensor(np.array(precomputed_imgs)).to(device)
+        combined = np.concatenate((face_crop_masked, face_crop), axis=2).transpose(2, 0, 1).astype(np.float32) / 255.0
+        out[i] = torch.from_numpy(combined)
+    return out.to(device)
 
 # ------------------------------------------------------------------------------
 # 感情ループ: 頭の動き・まばたきは通常ループと完全に同じで、表情だけが違うループ
@@ -789,6 +798,16 @@ if gpu_face_tensor is not None:
 # ==============================================================================
 # 6. Gradio サーバー起動
 # ==============================================================================
+def _preload_streamer():
+    """写真を選んだときにすぐ動き始められるよう、顔を動かすモデルを先に読み込んでおく（約15秒、裏で）"""
+    try:
+        time.sleep(5)
+        with gpu_lock:
+            get_streamer()
+        print("✅ 顔を少しずつ動かす準備完了（LivePortrait を読み込みました）", flush=True)
+    except Exception as e:
+        print(f"⚠️ 顔を動かすモデルの先読みをスキップ: {e}", flush=True)
+
 print("🚀 [4/4] Gradio サーバー起動中...")
 with gr.Blocks() as demo:
     # 1. 対話動画生成 API
@@ -1377,7 +1396,21 @@ def run_stream_job(job_id, img_path, duration, apply):
     import lp_stream
     J = stream_job
     try:
-        J["detail"] = "顔を動かすモデルを読み込み中"
+        if apply:
+            # 先に写真そのものを口パクの元にする（顔を動かすモデルの読み込み・写真の顔の調べに、
+            # 起動直後は約1分かかる。その間も新しい顔で話せるように。2026-12-14）
+            photo = cv2.imread(img_path)
+            if photo is None:
+                raise RuntimeError("写真を読めませんでした")
+            h, w = photo.shape[:2]
+            if max(h, w) > 1280:  # LivePortrait と同じ上限
+                sc = 1280 / max(h, w)
+                photo = cv2.resize(photo, (int(w * sc), int(h * sc)), interpolation=cv2.INTER_AREA)
+            photo = photo[: photo.shape[0] // 2 * 2, : photo.shape[1] // 2 * 2]
+            stream_apply_photo(photo, int(round(duration * 25)), job_id)
+            J["detail"] = "写真のまま話せます。顔を動かす準備中"
+        else:
+            J["detail"] = "顔を動かすモデルを読み込み中"
         st = get_streamer()
         J["detail"] = "写真の顔を調べています"
         with gpu_lock:
@@ -1387,10 +1420,8 @@ def run_stream_job(job_id, img_path, duration, apply):
                 st.add_loop(name, lp_stream.make_template(duration, IDLE_LOOP_PAD, expression=p.get("expression"),
                                                           eye_open=p.get("eye_open", 1.0), settings=motion_settings))
         total = st.n_frames("idle")
-        if apply:
-            # 送られた写真を、描くコマと同じ大きさにして口パクの元に（LivePortrait は写真をこの大きさで扱う）
-            photo = cv2.cvtColor(st.src["img"], cv2.COLOR_RGB2BGR)
-            stream_apply_photo(photo, total, job_id)
+        if apply and total != int(round(duration * 25)):
+            raise RuntimeError(f"コマ数が合いません（{total}）")
         J.update(total=total, detail="描いています")
         frames = J["frames"]  # この写真の入れ物（新しい写真が来ると入れ物ごと替わるので、前の写真のコマが混ざらない）
         t_draw = time.time()
@@ -1447,6 +1478,9 @@ def api_stream_start(image: UploadFile = File(...), duration: float = Form(0), a
     if apply and setup_job.get("state") == "running":
         from fastapi import HTTPException
         raise HTTPException(status_code=409, detail="今までの方式のアバター生成が実行中です")
+    if not apply and stream_job.get("apply") and stream_job.get("state") == "running":
+        from fastapi import HTTPException  # 試しのページから、本番の顔を作っている途中の仕事を止めないように
+        raise HTTPException(status_code=409, detail="今のアバターの顔を作っている途中です。終わってから試してください")
     job_id = stream_job["id"] + 1
     stream_job.update(id=job_id, state="running", detail="受け取りました", t0=time.time(), t_first=None, t_done=None,
                       total=0, sec_per_frame=None, frames={n: [] for n in STREAM_NAMES}, apply=bool(apply), talk_wait=0.0)
@@ -1725,6 +1759,7 @@ def sync_url_worker():
 
 if os.environ.get("AIVIS_ON_COLAB", "1") == "1":
     threading.Thread(target=aivis_setup_worker, daemon=True).start()
+threading.Thread(target=_preload_streamer, daemon=True).start()
 
 if USE_MOUNTED_APP:
     # 固定URL / URL受け渡しあり の運用: ダイレクトAPI(/api/*) と Gradio(/) を同じポート 7860 で提供（gradio.live 共有リンクは不要）
