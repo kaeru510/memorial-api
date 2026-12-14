@@ -3,6 +3,7 @@ Wav2Lip + LivePortrait 高速アバター常駐サーバー (Google Colab 実行
 静止画1枚から自動でアバター（ループ動画＆顔座標キャッシュ）を生成し、即座に対話可能にします。
 """
 
+import gc
 import os
 import sys
 import shutil
@@ -182,6 +183,19 @@ import torch
 import numpy as np
 import gradio as gr
 import audio
+
+
+def release_memory():
+    """片付けた顔のメモリを OS に返す（返さないと顔を替えるたびにたまり、メモリ不足で止められる。2026-12-14）"""
+    gc.collect()
+    torch.cuda.empty_cache()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 from models import Wav2Lip
 
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -228,8 +242,7 @@ def reload_avatar_cache(loop_video_path="/content/base_avatar_loop.mp4", cache_f
     import gc
     cached_frames, cached_coords, gpu_face_tensor = [], [], None
     emotion_cache.clear()
-    gc.collect()
-    torch.cuda.empty_cache()
+    release_memory()
 
     cache_data = np.load(cache_file_path)
     cached_coords = cache_data["coords"]
@@ -1327,7 +1340,7 @@ def stream_apply_photo(photo, total, job_id):
     with gpu_lock:
         cached_frames, cached_coords, gpu_face_tensor = [], [], None
         emotion_cache.clear()
-        torch.cuda.empty_cache()
+        release_memory()
         gpu = torch.zeros((total, 6, img_size, img_size), dtype=torch.float32, device=device)
         gpu[0] = face_tensor_row(photo, box).to(device)
         gpu_face_tensor = gpu

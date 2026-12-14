@@ -119,7 +119,9 @@ if not os.path.exists('/content/memorial-api'):
 for f in FILES:
     shutil.copy(f'/content/up/{f}', f'/content/memorial-api/{f}')
 subprocess.run('pkill -f colab_server.py; pkill -f vc_service.py', shell=True)
-env = dict(os.environ, NTFY_TOPIC=TOPIC, TUNNEL_MODE='cloudflare')
+# 大きな画像（1コマ 0.7MB）を片付けても OS にメモリが返らず、顔を替えるたびに約2GB ずつたまって
+# メモリ不足で止められていた（2026-12-14）。大きなかたまりは毎回 OS から借りて返す
+env = dict(os.environ, NTFY_TOPIC=TOPIC, TUNNEL_MODE='cloudflare', MALLOC_MMAP_THRESHOLD_='131072')
 subprocess.Popen('nohup python3 /content/memorial-api/colab_server.py > /content/server.log 2>&1 &', shell=True, env=env)
 print('started')
 '''
