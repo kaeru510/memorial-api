@@ -220,6 +220,12 @@ def history_count():
     return len(os.listdir(HISTORY_DIR)) if os.path.isdir(HISTORY_DIR) else 0
 
 
+def latest_history_stamp():
+    """一番新しい前の版の時刻（"YYYYmmdd_HHMMSS"）。↶ で顔・声と新しさを比べるため"""
+    names = sorted(os.listdir(HISTORY_DIR)) if os.path.isdir(HISTORY_DIR) else []
+    return names[-1][:15] if names else None
+
+
 def undo():
     """人物設定を1つ前の版に戻す。戻せたら新しい設定、前の版がなければ None"""
     with _lock:

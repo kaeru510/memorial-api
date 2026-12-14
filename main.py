@@ -130,6 +130,7 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 import brain
 import prep
 import avatar_pack
+import undo_log
 _chat_sessions = {}  # person_id -> (brain.version, chat)
 
 def get_chat(person_id):
@@ -1441,6 +1442,60 @@ def api_persona_chat_adjust(req: AdjustRequest):
         brain.adjust(gemini_client, GEMINI_MODEL, ins, req.respondent, req.relation)
     return {"kind": kind, "instruction": ins}
 
+KIND_NAME = {"face": "顔", "voice": "声", "persona": "人柄"}
+
+def _undo_target():
+    """↶ で戻すもの: 顔・声（undo_log）と人柄（persona_history）のうち、一番新しい変更"""
+    e = undo_log.latest()
+    ph = brain.latest_history_stamp()
+    if e and (not ph or e["t"] >= ph):
+        return e
+    if ph:
+        return {"kind": "persona", "t": ph, "label": "直し・資料・答えを入れる前の人柄"}
+    return None
+
+@app.post("/api/undo")
+def api_undo():
+    """顔・声・人柄のうち、一番新しい変更を1つ戻す（2026-12-14）"""
+    e = _undo_target()
+    if not e:
+        raise HTTPException(404, "戻せる前のものがありません")
+    kind = e["kind"]
+    if kind == "persona":
+        brain.undo()
+        return {"kind": kind, "message": "人柄を1つ前に戻しました"}
+    if kind == "voice":
+        if prep.trial_active():
+            raise HTTPException(409, "声の学習・試しの最中です。終わってから戻してください")
+        if not os.path.isdir(e.get("backup") or ""):
+            undo_log.drop(e)
+            raise HTTPException(410, "前の声の控えが見つかりませんでした（この1つは戻せません）")
+        vc_dir = os.path.dirname(VC_MODEL_PATH)
+        if os.path.isdir(vc_dir):  # 今の声も消さずに残す
+            shutil.move(vc_dir, f"{vc_dir}_戻す前_{undo_log.stamp()}")
+        shutil.copytree(e["backup"], vc_dir)
+        undo_log.drop(e)
+        url = fetch_latest_colab_url()
+        if url:
+            threading.Thread(target=upload_vc_model, args=(url,), daemon=True).start()
+        return {"kind": kind, "message": "声を1つ前に戻しました（GPU に届くまでの約2分は、今までの声のまま話します）"}
+    # 顔
+    face, copy = e.get("face"), e.get("copy")
+    if not (face and os.path.exists(face)):
+        undo_log.drop(e)
+        raise HTTPException(410, "前の顔の控えが見つかりませんでした（この1つは戻せません）")
+    if copy and os.path.isdir(copy):  # 描き終わっていた顔: 写しを送るだけ（数十秒）
+        try:
+            install_face_pack(copy, face)
+        except Exception as ex:
+            raise HTTPException(500, f"前の顔に戻せませんでした: {ex}")
+        undo_log.drop(e)
+        return {"kind": kind, "message": "顔を1つ前に戻しました", "idle_video_url": f"/static/avatar_idle.mp4?t={int(time.time())}"}
+    # 描きかけだった顔: 写真から描き直す（写真のまま話し、動きは少しずつ伸びる）
+    job_id, _, _ = start_face_stream(open(face, "rb").read())
+    undo_log.drop(e)
+    return {"kind": kind, "message": "顔を1つ前に戻しました（動きは少しずつなめらかになります）", "stream_id": job_id}
+
 @app.post("/api/persona/undo")
 def api_persona_undo():
     res = brain.undo()
@@ -1512,7 +1567,9 @@ def api_progress():
         nxt = {"action": "interview", "text": "インタビューに答えると、話し方と人柄が本人に近づきます"}
     else:
         nxt = {"action": "", "text": "違うところは、話しかけて直してください（例: もっとくだけた話し方に）"}
-    return {"look": look, "voice": voice, "persona": persona, "undo": brain.history_count(), "next": nxt,
+    ut = _undo_target()
+    undo = {"kind": ut["kind"], "name": KIND_NAME[ut["kind"]], "label": ut["label"]} if ut else None
+    return {"look": look, "voice": voice, "persona": persona, "undo": undo, "next": nxt,
             "drawing": bool(drawing), "detail": {"look": look_detail, "voice": voice_detail, "persona": persona_detail}}
 
 @app.get("/api/people")
@@ -1568,53 +1625,87 @@ def stream_frames(id: int, have: str = "", limit: int = 40):
 def avatar_stream(file: UploadFile = File(...)):
     """写真を今のアバターにする（新しい方式。2026-12-14）: その場で写真のまま話し、待機の動きは少しずつ伸びる。
     今までの /upload_avatar（約13分待ってから切り替え）の代わり"""
+    job_id, face_b, copy_b = start_face_stream(file.file.read())
+    if face_b:
+        undo_log.push("face", "写真を選ぶ前の顔", face=face_b, copy=copy_b)
+    return {"id": job_id}
+
+def start_face_stream(content):
+    """写真を今の顔にし、待機の動きを少しずつ描いてもらう。前の顔は控えへ（控えの場所を返す）"""
     url = fetch_latest_colab_url()
     if not url:
         raise HTTPException(503, "GPU（Colab）につながっていません")
-    content = file.file.read()
-    if os.path.exists(FACE_IMG_PATH):  # 前の顔写真は控えておく
-        bdir = os.path.join(BASE_DIR, "voice_data", "avatar_backups")
-        os.makedirs(bdir, exist_ok=True)
-        shutil.copy(FACE_IMG_PATH, os.path.join(bdir, f"face_{time.strftime('%Y%m%d_%H%M%S')}.jpg"))
-    res = requests.post(f"{url}/api/stream/start", files={"image": ("face.jpg", content, "image/jpeg")},
-                        data={"apply": "1"}, headers=TUNNEL_HEADERS, timeout=60)
-    if not res.ok:
-        raise HTTPException(res.status_code, res.text[:300])
-    with open(FACE_IMG_PATH, "wb") as f:
-        f.write(content)
-    # 前の顔の写しは消す（見回りが古い顔を Colab に送り返さないように）。新しい顔の写しは、
-    # 全部描き終わって Colab が「作り直し中」でなくなったら、見回り（avatar_pack.check_colab）が受け取る
-    if os.path.isdir(avatar_pack.COPY_DIR):  # 消さずに控えへ移す（前の顔に戻せるように）
-        shutil.move(avatar_pack.COPY_DIR, os.path.join(BASE_DIR, "voice_data", "avatar_backups",
-                                                       f"avatar_colab_{time.strftime('%Y%m%d_%H%M%S')}"))
+    with face_change():
+        # 前の顔写真と写しは控えへ移す（前の顔に戻せるように。写しを残すと見回りが古い顔を Colab に送り返す）。
+        # 新しい顔の写しは、全部描き終わって Colab が「作り直し中」でなくなったら、見回り（avatar_pack.check_colab）が受け取る
+        face_b, copy_b = _backup_current_face()
+        try:
+            res = requests.post(f"{url}/api/stream/start", files={"image": ("face.jpg", content, "image/jpeg")},
+                                data={"apply": "1"}, headers=TUNNEL_HEADERS, timeout=60)
+            if not res.ok:
+                raise HTTPException(res.status_code, res.text[:300])
+        except Exception:
+            _restore_backup(face_b, copy_b)  # 送れなかったので前の顔のまま
+            raise
+        with open(FACE_IMG_PATH, "wb") as f:
+            f.write(content)
     job_id = res.json()["id"]
     threading.Thread(target=_wait_stream_done, args=(job_id,), daemon=True).start()
     print(f"📷 新しい顔: 写真のまま話し始め、待機の動きを少しずつ描きます（仕事 {job_id}）")
-    return {"id": job_id}
+    return job_id, face_b, copy_b
 
 MANNEQUIN_DIR = os.path.join(BASE_DIR, "voice_data", "mannequin")
 MANNEQUIN_PACK = os.path.join(MANNEQUIN_DIR, "pack")  # 前もって作ったマネキンの顔（口パクの元・表情・顔の位置）
 
+class face_change:
+    """顔を替える仕事を1つずつにする（2026-12-14 試験: ↶ で前の顔を GPU に送っている最中に写真を選ぶと、
+    送っているファイルを控えへ移せず、写しが半分だけ消えた）。見回りの受け取り（_copy_lock）とも順番にする"""
+    def __enter__(self):
+        if not avatar_pack._copy_lock.acquire(timeout=180):
+            raise HTTPException(409, "顔を入れ替えている最中です。少し待ってからもう一度押してください")
+        self._b = avatar_pack.busy()
+        self._b.__enter__()
+
+    def __exit__(self, *a):
+        self._b.__exit__(*a)
+        avatar_pack._copy_lock.release()
+
+def _restore_backup(face_b, copy_b):
+    if copy_b and os.path.isdir(copy_b) and not os.path.exists(avatar_pack.COPY_DIR):
+        os.rename(copy_b, avatar_pack.COPY_DIR)
+
 def _backup_current_face():
+    """今の顔写真と顔の写し（口パクの元・表情）を控えへ。控えの場所を返す（ないものは None）"""
     bdir = os.path.join(BASE_DIR, "voice_data", "avatar_backups")
     os.makedirs(bdir, exist_ok=True)
-    ts = time.strftime('%Y%m%d_%H%M%S')
+    ts = undo_log.stamp()
+    face_b = copy_b = None
     if os.path.exists(FACE_IMG_PATH):
-        shutil.copy(FACE_IMG_PATH, os.path.join(bdir, f"face_{ts}.jpg"))
+        face_b = os.path.join(bdir, f"face_{ts}.jpg")
+        shutil.copy(FACE_IMG_PATH, face_b)
     if os.path.isdir(avatar_pack.COPY_DIR):
-        shutil.move(avatar_pack.COPY_DIR, os.path.join(bdir, f"avatar_colab_{ts}"))
+        copy_b = os.path.join(bdir, f"avatar_colab_{ts}")
+        if os.path.exists(copy_b):  # 同じ秒にもう一度控えるとき
+            copy_b += f"_{int(time.time() * 1000) % 1000:03d}"
+        # shutil.move は 写してから消す なので、使用中のファイルがあると半分だけ消える。rename は全部移るか何も起きないか
+        try:
+            os.rename(avatar_pack.COPY_DIR, copy_b)
+        except OSError as e:
+            raise HTTPException(409, f"今の顔のファイルが使用中で、控えに移せませんでした。少し待ってからもう一度: {e}")
+    return face_b, copy_b
 
 def install_face_pack(pack_dir, face_img, push=True):
     """前もって作った顔（pack_dir: 顔の写しと同じ中身）を今の顔にする。今の顔は控えへ。
     push: Colab につながっていれば送って、待機動画もそろえる（数十秒）"""
-    with avatar_pack.busy():
-        _backup_current_face()
+    with face_change():
+        backups = _backup_current_face()
         shutil.copytree(pack_dir, avatar_pack.COPY_DIR)
         shutil.copy(face_img, FACE_IMG_PATH)
         url = fetch_latest_colab_url() if push else None
         if url:
             avatar_pack.push_copy(url)
             sync_idle_video()
+    return backups
 
 @app.post("/api/avatar/mannequin")
 def avatar_mannequin():
@@ -1623,9 +1714,11 @@ def avatar_mannequin():
         raise HTTPException(404, "マネキンの顔がまだ作られていません")
     t0 = time.time()
     try:
-        install_face_pack(MANNEQUIN_PACK, os.path.join(MANNEQUIN_DIR, "mannequin.jpg"))
+        face_b, copy_b = install_face_pack(MANNEQUIN_PACK, os.path.join(MANNEQUIN_DIR, "mannequin.jpg"))
     except Exception as e:
         raise HTTPException(500, f"マネキンに切り替えられませんでした: {e}")
+    if face_b:
+        undo_log.push("face", "マネキンにする前の顔", face=face_b, copy=copy_b)
     print(f"🧑‍🎨 マネキンに切り替えました（{time.time() - t0:.1f}秒）")
     return {"status": "success", "elapsed": round(time.time() - t0, 1), "idle_video_url": f"/static/avatar_idle.mp4?t={int(time.time())}"}
 

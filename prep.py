@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 import colab_launch
+import undo_log
 import vc_download
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -314,6 +315,8 @@ def prep_accept():
         for name in ("model.pth", "ref.wav", "settings.json"):
             shutil.copy(os.path.join(tdir, name), os.path.join(vc_dir, name))
         S["trial"] = False
+        if backup:  # ↶ で前の声に戻せるように
+            undo_log.push("voice", "学習した声を使う前の声", backup=backup)
         set_step("done", "この声を使うようにしました" + (f"（前の声は {os.path.basename(backup)} に残してあります）" if backup else ""),
                  backup=backup)
     return S

@@ -199,7 +199,7 @@
         <span class="prog" id="pPersona" title=""><span>人柄</span><span class="pbar"><div></div></span></span>
       </div>
     </div>
-    <button class="icon-btn" id="undoBtn" onclick="undoPersona()" title="人柄を1つ前に戻す（直し・資料・答えを取り消す）"><svg><use href="#i-undo"/></svg></button>
+    <button class="icon-btn" id="undoBtn" onclick="undoLast()" title="1つ前に戻す（顔・声・人柄の一番新しい変更）"><svg><use href="#i-undo"/></svg></button>
     <button class="pill-btn opener" onclick="toggleDrop('saveMenu')"><svg><use href="#i-save"/></svg>保存</button>
     <div class="menu" id="saveMenu">
       <div class="note"><svg><use href="#i-check"/></svg>顔・声・人柄・会話の記憶は、このアプリに自動で保存されています</div>
@@ -351,6 +351,15 @@
   }
 
   // マネキンから始める: 前もって作ったマネキンの顔に替える（今の顔は控えに残る）
+  // 描き終わっている顔（マネキン・↶ で戻した顔）に切り替えたあと、その待機動画を出す
+  async function showReadyFace(idleUrl) {
+    SI.active = false; SI.id = SI.id + 0.5; SI.preview = null;
+    idleVideo.src = idleUrl; idleVideo.load(); await idleVideo.play().catch(() => {});
+    const sy = await (await fetch("/api/sync_idle", { method: "POST" })).json().catch(() => ({}));
+    if (sy.status === "success") setupEmotionIdle(sy.emotion_video_urls || {});
+    document.querySelector(".avatar-viewport").classList.remove("stream-on");
+  }
+
   async function startMannequin() {
     if (!confirm("今の顔を控えに残して、マネキンから始めますか？（写真を選ぶと、その人の顔になります）")) return;
     await waitIdle();
@@ -363,12 +372,7 @@
       const r = await fetch("/api/avatar/mannequin", { method: "POST" });
       if (!r.ok) throw new Error((await r.json()).detail || "失敗しました");
       const d = await r.json();
-      // 待機動画（前もって作ったマネキンの動き）に戻す
-      SI.active = false; SI.id = SI.id + 0.5; SI.preview = null;
-      idleVideo.src = d.idle_video_url; idleVideo.load(); await idleVideo.play().catch(() => {});
-      const sy = await (await fetch("/api/sync_idle", { method: "POST" })).json().catch(() => ({}));
-      if (sy.status === "success") setupEmotionIdle(sy.emotion_video_urls || {});
-      document.querySelector(".avatar-viewport").classList.remove("stream-on");
+      await showReadyFace(d.idle_video_url);  // 待機動画（前もって作ったマネキンの動き）に戻す
       notice("✨ マネキンになりました。写真を選ぶと、その人の顔になります", 6000);
       loadProgress();
     } catch (e) {
@@ -1008,8 +1012,9 @@
         el.querySelector(".pbar div").style.width = p[k] + "%";
         el.title = p.detail[k];
       }
-      document.getElementById("undoBtn").disabled = !p.undo;
-      document.getElementById("undoBtn").style.opacity = p.undo ? 1 : .4;
+      const ub = document.getElementById("undoBtn");
+      ub.disabled = !p.undo; ub.style.opacity = p.undo ? 1 : .4;
+      ub.title = p.undo ? `${p.undo.name}を1つ前に戻す（${p.undo.label}）` : "戻せる前のものはありません";
       renderProgress();
     } catch (e) {}
     // GPU が動きと表情を描いている間は、こまめに見る
@@ -1088,11 +1093,33 @@
     } catch (e) { notice("⚠️ " + e.message); }
     loadProgress();
   }
-  async function undoPersona() {
-    if (!confirm("人柄を1つ前の版に戻しますか？")) return;
-    const r = await fetch("/api/persona/undo", { method: "POST" });
-    notice(r.ok ? "↶ 人柄を1つ前に戻しました" : "⚠️ " + ((await r.json()).detail || "戻せませんでした"));
-    loadProgress();
+  // ↶ 顔・声・人柄のうち、一番新しい変更を1つ戻す（2026-12-14）
+  async function undoLast() {
+    await loadProgress();
+    const u = lastProgress && lastProgress.undo;
+    if (!u) { notice("戻せる前のものはありません"); return; }
+    if (!confirm(`${u.name}を1つ前に戻しますか？\n（${u.label}に戻ります）`)) return;
+    const prevView = document.querySelector(".avatar-viewport").classList.contains("stream-on");
+    try {
+      if (u.kind === "face") { await waitIdle(); setControlsDisabled(true); }
+      notice(`↶ ${u.name}を戻しています...`, 0);
+      const r = await fetch("/api/undo", { method: "POST" });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "戻せませんでした");
+      if (d.idle_video_url) await showReadyFace(d.idle_video_url);
+      else if (d.stream_id) {
+        const blob = await (await fetch("/api/stream/face?t=" + Date.now())).blob();
+        siPreview(blob);
+        await siStart(d.stream_id, blob);
+      }
+      notice("↶ " + d.message, 6000);
+    } catch (e) {
+      if (!prevView && !SI.active) document.querySelector(".avatar-viewport").classList.remove("stream-on");
+      notice("⚠️ " + e.message, 8000);
+    } finally {
+      setControlsDisabled(false);
+      loadProgress();
+    }
   }
 
   // インタビュー: AI が今の人柄から足りないことを質問し、答えをそのまま人柄に足す（話しかける欄で答える）
