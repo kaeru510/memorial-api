@@ -153,11 +153,22 @@ def split_long(s, e, maxlen=12.0):
     return out
 
 
+def has_moving_picture(video):
+    """動く絵があるか。mp3 などのジャケット画像（attached_pic）は絵に数えない"""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+                        "stream=codec_type:stream_disposition=attached_pic", "-of", "csv=p=0", video],
+                       capture_output=True, text=True, timeout=60)
+    return any(l.strip().startswith("video") and not l.strip().endswith(",1") for l in r.stdout.splitlines())
+
+
 def face_candidates(video, outdir, n=3, times=None):
     """0.5秒おきにコマを見て、顔が大きく・真ん中にあり・ぶれていないものを選ぶ（同じ場面からは1枚）。
     times（秒の並び）を渡すと、その時刻のコマだけを見る。本人を選んだときは、本人が話し始める少し前を渡す
     （その人の顔が映っていて、口が閉じていることが多い。2人の動画で相手の顔が選ばれていた、2026-12-10）"""
     import cv2
+    # 音声だけのファイル（wav・mp3・m4a など）には絵がない。cv2 に渡すと終わらずに回り続けたので、先に確かめる（2026-12-14）
+    if not has_moving_picture(video):
+        return []
     det = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     cap = cv2.VideoCapture(video)
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0

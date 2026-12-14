@@ -52,7 +52,7 @@
 <div class="wrap">
   <p><a href="/">← アバターに戻る</a></p>
   <h1>声と顔の準備</h1>
-  <p class="lead">本人が話している動画を1本入れると、声と顔を用意します。途中で、データに問題がないかを確かめます。動画や声はこのパソコンと、自分の Colab の中だけで使います。</p>
+  <p class="lead">本人が話している動画か音声を1本入れると、声と顔を用意します（音声だけのときは声だけ）。途中で、データに問題がないかを確かめます。動画や声はこのパソコンと、自分の Colab の中だけで使います。</p>
 
   <div class="card" id="cColab">
     <h2><span class="num">0</span>Colab（GPU）</h2>
@@ -61,8 +61,8 @@
   </div>
 
   <div class="card" id="c1">
-    <h2><span class="num">1</span>動画を入れる</h2>
-    <p class="status">本人が話している動画（家族の集まり・ビデオ通話の録画など）。本人の声が合わせて2分以上あると良いです。ほかの人が話していても、あとで本人を選べます。</p>
+    <h2><span class="num">1</span>動画か音声を入れる</h2>
+    <p class="status">本人が話している動画（家族の集まり・ビデオ通話の録画など）か、音声ファイル（wav・mp3・m4a、留守電・ボイスメモなど）。本人の声が合わせて2分以上あると良いです。ほかの人が話していても、あとで本人を選べます。</p>
     <div class="row">
       <input type="file" id="video" accept="video/*,audio/*">
       <button id="btnUpload" onclick="upload()">入れる</button>
@@ -100,7 +100,7 @@
 
   <div class="card" id="c6">
     <h2><span class="num">6</span>顔（アバター）</h2>
-    <p class="status">動画から顔の候補を選びました。使う顔を選んでください（作るのに20〜30分かかります）。手持ちの写真を使うときは、アバターの画面の「📷 写真を変更」から。</p>
+    <p class="status" id="faceLead">動画から顔の候補を選びました。使う顔を選んでください（作るのに20〜30分かかります）。手持ちの写真を使うときは、アバターの画面の「📷 写真を変更」から。</p>
     <table class="checks" id="faceCheck"></table>
     <div class="faces" id="faces"></div>
     <div class="row"><button id="btnFace" onclick="makeAvatar()" disabled>この顔でアバターを作る</button></div>
@@ -156,7 +156,7 @@ function render() {
   $("m1").className = "msg" + (st === "error" ? " err" : "");
   $("m1").innerHTML = st === "analyzing" ? "⏳ " + esc(S.detail)
     : st === "error" ? esc(S.detail)
-    : S.video_name ? `入れた動画: ${esc(S.video_name)}（${Math.round((S.video_info || {}).duration || 0)}秒）` : "";
+    : S.video_name ? `入れた${(S.video_info || {}).has_video === false ? "音声" : "動画"}: ${esc(S.video_name)}（${Math.round((S.video_info || {}).duration || 0)}秒）` : "";
 
   // 2. 本人を選ぶ
   card("c2", !after(0) ? "off" : st === "choose" ? "now" : "done");
@@ -205,6 +205,7 @@ function render() {
   // 6. 顔
   card("c6", !S.face_check ? "off" : avatarBusy ? "now" : "");
   $("faceCheck").innerHTML = checkRows(S.face_check ? [S.face_check] : []);
+  $("faceLead").style.display = (S.video_info || {}).has_video === false ? "none" : "";
   const fk = JSON.stringify([S.job, S.faces, faceSel, !!S.face_check]);
   if ($("faces").dataset.k !== fk) {
     $("faces").dataset.k = fk;
@@ -224,7 +225,7 @@ async function act(fn, msgId) {
 }
 function upload() {
   const f = $("video").files[0];
-  if (!f) { $("m1").innerText = "動画を選んでください"; return; }
+  if (!f) { $("m1").innerText = "動画か音声のファイルを選んでください"; return; }
   const fd = new FormData(); fd.append("file", f);
   $("m1").innerText = "⏳ 送っています...";
   act(() => api("/api/prep/video", { method: "POST", body: fd }), "m1");

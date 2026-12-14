@@ -1,5 +1,5 @@
 """
-prep.py - 準備のページ（/static/prep.html）の裏側: 動画1本 → 本人を選ぶ → データの確かめ → 声の学習 → 試しの声 → 使う／戻す
+prep.py - 準備のページ（/static/prep.html）の裏側: 動画か音声ファイル1本（wav・mp3・m4a など。2026-12-14〜）→ 本人を選ぶ → データの確かめ → 声の学習 → 試しの声 → 使う／戻す
 （2026-12-12。黒い画面のコマンド video_to_voice.py と同じことを、ブラウザだけでできるように）
 
 質を落とさないために、途中で必ず確かめる:
@@ -87,13 +87,16 @@ def run_tool(*args, timeout=3600):
 
 
 def probe(video):
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                        "format=duration:stream=codec_type,width,height:stream_disposition=attached_pic",
                         "-of", "json", video], capture_output=True, text=True, timeout=60)
     d = json.loads(r.stdout or "{}")
-    v = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), {})
+    # mp3 などのジャケット画像（attached_pic）は動画に数えない
+    v = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"
+              and not (s.get("disposition") or {}).get("attached_pic")), {})
     has_audio = any(s.get("codec_type") == "audio" for s in d.get("streams", []))
     return {"duration": float(d.get("format", {}).get("duration", 0) or 0), "width": v.get("width"),
-            "height": v.get("height"), "has_audio": has_audio}
+            "height": v.get("height"), "has_audio": has_audio, "has_video": bool(v)}
 
 
 def length_level(sec):
@@ -106,16 +109,17 @@ def analyze_worker(video):
         info = probe(video)
         S["video_info"] = info
         if not info["has_audio"]:
-            return set_step("error", "動画に音が入っていません。音の入った動画にしてください")
+            return set_step("error", "音が入っていません。音の入った動画か音声ファイルにしてください")
+        what = "動画" if info["has_video"] else "音声"
         if info["duration"] < 20:
-            return set_step("error", f"動画が短すぎます（{info['duration']:.0f}秒）。本人が2分以上話している動画が良いです")
-        set_step("analyzing", f"話している人ごとに分けています（{info['duration'] / 60:.0f}分の動画で数分かかります）")
+            return set_step("error", f"{what}が短すぎます（{info['duration']:.0f}秒）。本人が2分以上話している{what}が良いです")
+        set_step("analyzing", f"話している人ごとに分けています（{max(1, round(info['duration'] / 60))}分の{what}で数分かかります）")
         res = run_tool(os.path.join(TOOLS, "from_video.py"), video, job_dir())
         people = sorted(({"id": int(k), "seconds": p["seconds"], "segments": p["segments"], "level": length_level(p["seconds"]),
                           "sample": f"見本_人{k}.wav"} for k, p in res["people"].items()), key=lambda p: -p["seconds"])
         set_step("choose", "見本を聞いて、本人を選んでください", people=people, faces=res.get("faces", []))
     except Exception as e:
-        set_step("error", f"動画を読めませんでした: {e}")
+        set_step("error", f"読めませんでした（動画か音声のファイルか確かめてください）: {e}")
 
 
 @router.post("/api/prep/video")
@@ -150,14 +154,19 @@ def pick_worker(person):
             shutil.rmtree(os.path.join(job_dir(), d), ignore_errors=True)
         res = run_tool(os.path.join(TOOLS, "from_video.py"), video, job_dir(), "--pick", str(person))
         S["faces"] = res.get("faces", [])
+        audio_only = not (S.get("video_info") or {}).get("has_video", True)
         set_step("picking", "データを確かめています（声の長さ・雑音・ほかの人の声の混ざり）")
         chk = run_tool(os.path.join(TOOLS, "check_voice_data.py"), "data", job_dir())
         levels = [c["level"] for c in chk["checks"]]
         can = "ng" not in levels
         msg = ("すべて問題ありません。声の学習に進めます" if all(l == "ok" for l in levels) else
                "△ の項目があります。理由を読んで、良ければ学習に進めます" if can else
-               "✕ の項目があるので、このデータでは学習できません。理由のとおり動画を替えてください")
-        set_step("checked", msg, checks=chk["checks"], face_check=chk.get("face"), can_train=can,
+               "✕ の項目があるので、このデータでは学習できません。理由のとおり動画か音声を替えてください")
+        face = chk.get("face")
+        if audio_only:  # 音声だけのときは顔がないのが当たり前。✕ にせず、写真から作れることを伝える
+            face = {"key": "face", "name": "顔", "level": "warn", "value": "音声だけのファイル",
+                    "msg": "顔は、アバターの画面の ≡ →「写真1枚から顔を作り直す」で写真から作れます"}
+        set_step("checked", msg, checks=chk["checks"], face_check=face, can_train=can,
                  clips=chk.get("clips"), seconds=chk.get("seconds"))
     except Exception as e:
         set_step("error", f"確かめに失敗しました: {e}")
