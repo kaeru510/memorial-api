@@ -169,12 +169,23 @@ def learn_step(req: StepRequest):
 def _reset_all():
     """新しく作る: 顔はマネキン・声は読み上げの声・人柄は空に（どれも控えにある）"""
     res = {}
+    if os.path.isdir(CFG["vc_dir"]):
+        # 控えに同じものがあるので、今の声は外してよい（読み上げの声に戻る）。2026-12-15 試験: 起動直後に声を GPU へ
+        # 送っている最中で model.pth が使用中だと rmtree が途中で止まる → フォルダごと rename（全部移るか何も起きないか）。
+        # 移せなければ、顔・人柄にも触らずに知らせる
+        gone = _unique("外した声_")
+        for _ in range(10):
+            try:
+                os.rename(CFG["vc_dir"], gone)
+                break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            raise HTTPException(409, "声のファイルを GPU に送っている最中です。2分ほど待ってから、もう一度押してください")
+        shutil.rmtree(gone, ignore_errors=True)
     if not is_mannequin():
         CFG["install_face_pack"](CFG["mannequin_pack"], CFG["mannequin_img"])
         res["idle_video_url"] = f"/static/avatar_idle.mp4?t={int(time.time())}"
-    if os.path.isdir(CFG["vc_dir"]):
-        # 控えに同じものがあるので、今の声は消してよい（読み上げの声に戻る）
-        shutil.rmtree(CFG["vc_dir"])
     brain.reset_persona()
     print("🎓 新しく作る: 顔はマネキン・声は読み上げ・人柄は空にしました")
     return res
@@ -192,6 +203,22 @@ def learn_cancel():
         if CFG["trial_active"]():
             raise HTTPException(409, "声の学習・試しの最中です。準備のページで終わるのを待つか、やめてから戻ってください")
         changed, res = [], {}
+        # 声（一番先に。使用中で移せなければ、何も変えずに知らせる）
+        vc, old_vc = CFG["vc_dir"], os.path.join(ck, "voice")
+        if _voice_sig(vc) != (_voice_sig(old_vc) if os.path.isdir(old_vc) else None):
+            if os.path.isdir(vc):  # 学習画面で作った声も消さずに残す
+                bdir = os.path.join(CFG["base_dir"], "voice_data", "avatar_backups")
+                os.makedirs(bdir, exist_ok=True)
+                try:
+                    os.rename(vc, os.path.join(bdir, f"seedvc_live_取り消し_{_stamp()}"))
+                except OSError:
+                    raise HTTPException(409, "声のファイルを GPU に送っている最中です。2分ほど待ってから、もう一度押してください")
+            if os.path.isdir(old_vc):
+                shutil.copytree(old_vc, vc)
+                url = CFG["colab_url"]()
+                if url:
+                    threading.Thread(target=CFG["upload_voice"], args=(url,), daemon=True).start()
+            changed.append("声")
         # 人柄
         old_p = None
         if os.path.exists(os.path.join(ck, "persona.json")):
@@ -200,19 +227,6 @@ def learn_cancel():
         if brain.persona_bytes() != old_p:
             brain.restore_persona(old_p)
             changed.append("人柄")
-        # 声
-        vc, old_vc = CFG["vc_dir"], os.path.join(ck, "voice")
-        if _voice_sig(vc) != (_voice_sig(old_vc) if os.path.isdir(old_vc) else None):
-            if os.path.isdir(vc):  # 学習画面で作った声も消さずに残す
-                bdir = os.path.join(CFG["base_dir"], "voice_data", "avatar_backups")
-                os.makedirs(bdir, exist_ok=True)
-                os.rename(vc, os.path.join(bdir, f"seedvc_live_取り消し_{_stamp()}"))
-            if os.path.isdir(old_vc):
-                shutil.copytree(old_vc, vc)
-                url = CFG["colab_url"]()
-                if url:
-                    threading.Thread(target=CFG["upload_voice"], args=(url,), daemon=True).start()
-            changed.append("声")
         # 顔
         old_face, old_copy = os.path.join(ck, "face.jpg"), os.path.join(ck, "copy")
         if not os.path.exists(old_face):

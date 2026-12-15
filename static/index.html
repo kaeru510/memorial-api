@@ -1177,8 +1177,11 @@
     notice("🗣 質問を考えています...", 0);
     try {
       const r = await fetch("/api/persona/followups" + (L.active && L.who === "self" ? "?self_mode=1" : ""), { method: "POST" });
-      interview.qs = (await r.json()).questions || []; interview.i = 0;
+      const qs = (await r.json()).questions || [];
+      if (!interview.on) return;  // 待っている間に 終える を押した（終えたあとに質問を出さない）
+      interview.qs = qs; interview.i = 0;
     } catch (e) { interview.qs = []; }
+    if (!interview.on) return;
     if (!interview.qs.length) { notice("⚠️ 質問を作れませんでした"); endInterview(); return; }
     hideNotice();
     showQuestion();
