@@ -22,6 +22,7 @@ from pydantic import BaseModel
 
 import brain
 import models
+import prep
 
 router = APIRouter()
 CFG = {}
@@ -103,7 +104,7 @@ def _progress_view(s=None):
     ok = {k: p[k] >= v for k, v in LINES.items()}
     return {**s, "lines": LINES, "ok": ok, "can_save": s.get("active", False) and all(ok.values()),
             "mannequin": is_mannequin(), "look": p["look"], "voice": p["voice"], "persona": p["persona"],
-            "detail": p["detail"], "drawing": p.get("drawing", False)}
+            "detail": p["detail"], "drawing": p.get("drawing", False), "rec": prep.rec_view() if s.get("active") else None}
 
 
 @router.get("/api/learn/state")
@@ -125,6 +126,7 @@ def learn_start():
         if os.path.isdir(ck):
             shutil.rmtree(ck)
         os.makedirs(ck)
+        prep.clear_recordings()  # インタビューの録画は、この学習画面の分だけ使う
         with CFG["face_change"]():  # 顔を替えている最中に写さない
             if os.path.exists(CFG["face_img"]):
                 shutil.copy(CFG["face_img"], os.path.join(ck, "face.jpg"))
@@ -205,7 +207,8 @@ def learn_cancel():
             _save_state({"active": False})
             return {"message": "学習画面を閉じました", "changed": []}
         if CFG["trial_active"]():
-            raise HTTPException(409, "声の学習・試しの最中です。準備のページで終わるのを待つか、やめてから戻ってください")
+            raise HTTPException(409, "声の学習・試しの最中です。終わるまで待ってから戻ってください")
+        prep.clear_recordings()
         changed, res = [], {}
         # 声（一番先に。使用中で移せなければ、何も変えずに知らせる）
         vc, old_vc = CFG["vc_dir"], os.path.join(ck, "voice")

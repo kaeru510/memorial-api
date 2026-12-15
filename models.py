@@ -165,11 +165,62 @@ def save_active(mid=None, name=None):
 
 
 def _install(mid):
-    """モデルのフォルダの中身を、今の場所に入れる（ないものは今の場所からも消す）"""
+    """モデルのフォルダの中身を、今の場所に入れる（ないものは今の場所からも消す）。
+    全部入れるか、何も変えないか（2026-12-15: 声のファイルが送信中で使用中のとき、顔だけ入れたところで 409 で止まり、
+    今のモデルの名前のまま中身が混ざった → 次の切り替えでその混ざった中身を前のモデルに保存してしまった）"""
     slot = _dir(mid)
     have = set(_slot_files(slot))
     targets = avatar_pack.install_targets()
     with avatar_pack._copy_lock:
+        # 1) 変えるファイルを先に全部どかす（使用中ならここで失敗する → どかした分を戻して、何も変えずに 409）
+        moved = []  # (dest, old)
+        todo = []   # (src or None, dest)
+        for arc, dest in targets.items():
+            src = os.path.join(slot, *arc.split("/"))
+            if arc in have:
+                if not _same(src, dest):
+                    todo.append((src, dest))
+            elif arc.startswith(("persona/", "voice/")) and os.path.exists(dest):
+                todo.append((None, dest))  # 人柄・家族・声がないモデルなら、前のモデルのものを残さない
+        def undo():
+            for dest, old in reversed(moved):
+                try:
+                    if os.path.exists(dest):
+                        os.remove(dest)
+                    os.replace(old, dest)
+                except OSError as e:
+                    print(f"⚠️ 切り替えを元に戻せなかったファイル: {dest}（控え {old}）: {e}", flush=True)
+        try:
+            for _src, dest in todo:
+                if os.path.exists(dest):
+                    old = dest + ".old"
+                    if os.path.exists(old):
+                        os.remove(old)
+                    for k in range(20):
+                        try:
+                            os.replace(dest, old)
+                            break
+                        except PermissionError:
+                            if k == 19:
+                                raise
+                            time.sleep(0.5)
+                    moved.append((dest, old))
+            # 2) 新しいものを入れる
+            for src, dest in todo:
+                if src:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    shutil.copy2(src, dest + ".part")
+                    os.replace(dest + ".part", dest)
+        except Exception as e:
+            undo()
+            if isinstance(e, PermissionError):
+                raise HTTPException(409, "声や顔のファイルを使っている最中です。少し待ってから、もう一度選んでください")
+            raise
+        for _dest, old in moved:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
         # 顔の写し（顔の名札 avatar.json ごと入れ替え。前の顔の表情が残らないように）
         copy_dir = avatar_pack.COPY_DIR
         tmp = copy_dir + ".tmp"
@@ -181,13 +232,6 @@ def _install(mid):
                 shutil.copy2(src, os.path.join(tmp, n))
         shutil.rmtree(copy_dir, ignore_errors=True)
         os.replace(tmp, copy_dir)
-        for arc, dest in targets.items():
-            src = os.path.join(slot, *arc.split("/"))
-            if arc in have:
-                if not _same(src, dest):
-                    _replace(src, dest)
-            elif arc.startswith(("persona/", "voice/")) and os.path.exists(dest):
-                _remove(dest)  # 人柄・家族・声がないモデルなら、前のモデルのものを残さない
         # 会話の記憶はまるごと入れ替え
         logs = avatar_pack.logs_dir()
         shutil.rmtree(logs, ignore_errors=True)

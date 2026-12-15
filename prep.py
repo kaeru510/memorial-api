@@ -31,6 +31,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.join(HERE, "voice_tools")
 PREP_DIR = os.environ.get("PREP_DIR") or os.path.join(HERE, "voice_data", "prep")
 STATE_FILE = os.path.join(PREP_DIR, "state.json")
+# 自分を残す のインタビューで撮った録画（アバターが話している間は止めてある）。学習画面に入るたび・戻るで空にする
+REC_DIR = os.environ.get("REC_DIR") or os.path.join(HERE, "voice_data", "learn", "rec")
 TEST_TEXT = "やあ、よく来たね。元気にしてたかい。今日はゆっくりしていきなさい。"
 
 router = APIRouter()
@@ -119,6 +121,10 @@ def analyze_worker(video):
         people = sorted(({"id": int(k), "seconds": p["seconds"], "segments": p["segments"], "level": length_level(p["seconds"]),
                           "sample": f"見本_人{k}.wav"} for k, p in res["people"].items()), key=lambda p: -p["seconds"])
         set_step("choose", "見本を聞いて、本人を選んでください", people=people, faces=res.get("faces", []))
+        if S.get("auto") and people:  # 自分を残す の録画: 一番長く話している人が本人（ほかはアバターの声のもれくらい）
+            S["pick"] = people[0]["id"]
+            set_step("picking", "本人の声を学習用の文に切り出しています")
+            pick_worker(people[0]["id"])
     except Exception as e:
         set_step("error", f"読めませんでした（動画か音声のファイルか確かめてください）: {e}")
 
@@ -141,6 +147,105 @@ def prep_video(file: UploadFile = File(...)):
         save()
     threading.Thread(target=analyze_worker, args=(video,), daemon=True).start()
     return S
+
+
+# ---------------------------------------------------- 1'. 自分を残す のインタビューの録画（2026-12-15）
+def _busy():
+    return S.get("step") in ("analyzing", "picking", "training", "testing") or S.get("trial")
+
+
+def clear_recordings():
+    shutil.rmtree(REC_DIR, ignore_errors=True)
+
+
+def recordings():
+    if not os.path.isdir(REC_DIR):
+        return []
+    return sorted(os.path.join(REC_DIR, n) for n in os.listdir(REC_DIR) if n.endswith(".mp4"))
+
+
+def _ffmpeg(*args):
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", *args], capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "ffmpeg が失敗").strip().splitlines()[-1][:300])
+
+
+def _start_from_recordings():
+    """たまった録画を1本につないで、声の学習の流れを最初から自動で（本人を選ぶ・学習・使う まで）"""
+    with _lock:
+        if _busy():
+            return False
+        recs = recordings()
+        if not recs:
+            return False
+        S.clear()
+        S.update(job=time.strftime("%Y%m%d_%H%M%S"), step="analyzing", detail="インタビューの録画をつないでいます",
+                 auto=True, video_name=f"インタビューの録画 {len(recs)}本")
+        os.makedirs(job_dir(), exist_ok=True)
+        save()
+    def work():
+        try:
+            video = os.path.join(job_dir(), "video.mp4")
+            if len(recs) == 1:
+                shutil.copy(recs[0], video)
+            else:
+                lst = os.path.join(job_dir(), "list.txt")
+                with open(lst, "w", encoding="utf-8") as f:
+                    f.writelines(f"file '{r.replace(os.sep, '/')}'\n" for r in recs)
+                _ffmpeg("-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", video)
+            analyze_worker(video)  # 本人を選ぶ → 確かめ → 学習 → 使う まで、この中で順に進む
+        except Exception as e:
+            set_step("error", f"録画をつなげませんでした: {e}")
+        if len(recordings()) > len(recs):  # 学習している間に次の録画が届いた → 全部でもう一度
+            _start_from_recordings()
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
+def rec_view():
+    """学習画面に出す、インタビューの録画からの声の学習の様子"""
+    n = len(recordings())
+    if not n:
+        return None
+    auto = bool(S.get("auto"))
+    tr = S.get("train") or {}
+    faces = [f["file"] for f in (S.get("faces") or [])] if auto else []
+    msg = {"analyzing": "録画から、あなたの声を探しています", "picking": "声を学習用に切り出して確かめています",
+           "training": f"あなたの声を学習しています（{round(tr.get('elapsed', 0) / 60)}分）", "testing": "学習した声を仕上げています",
+           "done": "録画から学習した声で話しています"}.get(S.get("step"), "") if auto else \
+        "今の作業が終わったら、録画から声を学習します" if _busy() else ""
+    if auto and S.get("step") in ("checked", "error"):
+        msg = S.get("detail", "")
+    return {"count": n, "auto": auto, "step": S.get("step"), "msg": msg, "faces": faces, "job": S.get("job")}
+
+
+@router.post("/api/prep/recording")
+def prep_recording(file: UploadFile = File(...)):
+    """インタビューの録画（webm など）を受け取ってためる。同じ形の mp4（720p・25コマ・声 48kHz）にそろえておき、
+    手が空いていれば、たまった全部で声の学習を始める。学習中なら次の録画のときに全部で学習し直す"""
+    os.makedirs(REC_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    raw = os.path.join(REC_DIR, f"{stamp}_raw{os.path.splitext(file.filename or '')[1] or '.webm'}")
+    with open(raw, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+    out = os.path.join(REC_DIR, f"{stamp}.mp4")
+    try:
+        enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+               "-c:a", "aac", "-ar", "48000", "-ac", "1"]
+        if probe(raw)["has_video"]:
+            _ffmpeg("-i", raw, "-vf", "scale=-2:'min(720,trunc(ih/2)*2)',fps=25", *enc, out)
+        else:  # カメラなし（声だけ）: つなげるように黒い絵を付ける（顔の候補は出ない）
+            _ffmpeg("-i", raw, "-f", "lavfi", "-i", "color=c=black:s=640x360:r=25", "-map", "0:a", "-map", "1:v",
+                    "-shortest", *enc, out)
+    except Exception as e:
+        raise HTTPException(400, f"録画を読めませんでした: {e}")
+    finally:
+        if os.path.exists(raw):
+            os.remove(raw)
+    secs = sum(probe(r)["duration"] for r in recordings())
+    started = _start_from_recordings()
+    print(f"🎥 インタビューの録画を受け取りました（合わせて {secs:.0f}秒、{'声の学習を始めます' if started else '今の作業のあとで'}）", flush=True)
+    return {"ok": True, "seconds": round(secs), "started": started}
 
 
 # ---------------------------------------------------- 2. 本人を選ぶ → 学習用に切り出して確かめる
@@ -169,6 +274,10 @@ def pick_worker(person):
                     "msg": "顔は、アバターの画面の ≡ →「写真1枚から顔を作り直す」で写真から作れます"}
         set_step("checked", msg, checks=chk["checks"], face_check=face, can_train=can,
                  clips=chk.get("clips"), seconds=chk.get("seconds"))
+        if S.get("auto") and can:  # 自分を残す の録画: そのまま学習へ（✕ のときは、次のインタビューで録画が増えたらもう一度）
+            S.update(test=None, train=None)
+            set_step("training", "準備中...")
+            train_worker(1000)
     except Exception as e:
         set_step("error", f"確かめに失敗しました: {e}")
 
@@ -272,6 +381,8 @@ def train_worker(steps):
                     ja=os.path.exists(os.path.join(jdir, "test_ja.wav")) and out_name != "test_ja.wav")
         set_step("trial", "試しの声を聞いて、使うか戻すかを決めてください（いまアプリは試しの声で話します）",
                  test=test, train={**S.get("train", {}), "minutes": round((time.time() - t0) / 60, 1)})
+        if S.get("auto"):  # 学習画面の中なので、そのまま使う（いやなら学習画面の 戻る で全部取り消せる）
+            prep_accept()
     except Exception as e:
         S["trial"] = False
         set_step("checked" if S.get("checks") else "error", f"学習できませんでした: {e}")

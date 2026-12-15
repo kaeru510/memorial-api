@@ -218,7 +218,8 @@
     .lbar .pct { width: 40px; text-align: right; color: var(--text3); font-size: 12px; }
     .lcap { font-size: 12px; color: var(--text3); padding: 8px 12px 0; }
     .learn-panel { display: none; flex-direction: column; gap: 10px; max-width: 600px; margin: 0 auto; }
-    body.learning .learn-panel { display: flex; }
+    body.learning .learn-panel { display: flex; max-height: 38vh; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--surface2) transparent; }  /* 中身が増えても顔の絵に重ならない */
+    body.learning.has-rec .avatar-viewport { width: min(100%, 26vh); }  /* 録画の知らせが出ている間は顔の絵を少し小さく */
     body.learning .input-row { display: none; }
     body.learning .bottom.live .learn-panel { display: none; }
     body.learning .avatar-viewport { width: min(100%, 34vh); }
@@ -236,7 +237,11 @@
     .lfoot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text3); }
     .lfoot select { background: var(--surface2); color: var(--text); border: 0; border-radius: 8px; padding: 6px 8px; font-size: 12px; font-family: inherit; }
     .lmore { background: transparent; border: 0; color: var(--text3); font-size: 13px; cursor: pointer; padding: 8px; font-family: inherit; }
-    .cam-pip { position: absolute; right: 10px; bottom: 10px; width: 30%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 12px; z-index: 11;
+    #recInfo .rec-msg { text-align: center; color: var(--text3); font-size: 13px; margin: 2px 0 6px; }
+  #recInfo .rec-face { width: 100%; display: flex; flex-direction: row; align-items: center; gap: 12px; text-align: left; }
+  #recInfo .rec-face img { width: 44px; height: 44px; flex: none; object-fit: cover; border-radius: 50%; }
+  #recInfo .rec-face small { display: block; }
+  .cam-pip { position: absolute; right: 10px; bottom: 10px; width: 30%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 12px; z-index: 11;
                transform: scaleX(-1); display: none; border: 2px solid rgba(255,255,255,.6); }
     .cam-pip.on { display: block; }
     /* 声で話す（2026-12-15）: マイクを入れたまま話す。下は マイク・音の波・終わる だけ */
@@ -1432,9 +1437,9 @@
     interview.i++;
     if (interview.i < interview.qs.length) showQuestion(); else interview.saving.then(nextQuestions);
   }
-  async function endInterview() {
+  async function endInterview(send = true) {
     interview.on = false;
-    stopCamPip();
+    stopCamPip(send);
     document.getElementById("interviewBar").classList.remove("on");
     document.getElementById("bottom").classList.remove("live");
     if (isListening && recognition) recognition.stop();
@@ -1618,7 +1623,8 @@
     document.body.classList.toggle("learning", !!L.active);
     if (!L.active) {
       document.getElementById("learnPanel").innerHTML = "";
-      if (was && interview.on) endInterview();
+      document.body.classList.remove("has-rec"); clearTimeout(recPoll);
+      if (was && interview.on) endInterview(false);
       return;
     }
     for (const [id, k] of [["lbLook", "look"], ["lbVoice", "voice"], ["lbPersona", "persona"]]) {
@@ -1634,6 +1640,31 @@
     document.getElementById("learnCap").innerText = L.can_save ? "3本とも線を越えました。保存すると、ホームの話し相手が新しくなります"
       : `3本とも線を越えたら保存できます（まだ: ${miss.join("・")}）`;
     if (!was || L.step !== renderedStep) renderLearnPanel();
+    showRecInfo();
+  }
+  // インタビューの録画からの声の学習の様子と、録画から選んだ顔の候補（自分を残す。2026-12-15）
+  let recPoll = null, recFaceDone = "";
+  function showRecInfo() {
+    const el = document.getElementById("recInfo");
+    if (!el) return;
+    const r = L.rec;
+    clearTimeout(recPoll);
+    const show = !!(r && (r.msg || (r.faces.length && recFaceDone !== r.job)));
+    document.body.classList.toggle("has-rec", show);
+    if (!show) { el.innerHTML = ""; return; }
+    const face = r.faces.length && recFaceDone !== r.job
+      ? `<button class="lcard rec-face" onclick="useRecFace('${esc(r.faces[0])}', '${esc(r.job)}')">
+           <img src="/api/prep/file/${encodeURIComponent(r.faces[0])}?j=${esc(r.job)}" alt=""><span>姿: 録画の顔にする<small>インタビューの録画から、よく映ったところを選びました</small></span></button>` : "";
+    el.innerHTML = (r.msg ? `<p class="rec-msg">${esc(r.msg)}</p>` : "") + face;
+    if (["analyzing", "picking", "training", "testing"].includes(r.step) || (!r.auto && r.msg)) recPoll = setTimeout(refreshLearn, 5000);
+  }
+  async function useRecFace(name, job) {
+    try {
+      const b = await (await fetch(`/api/prep/file/${encodeURIComponent(name)}`)).blob();
+      recFaceDone = job;
+      showRecInfo();
+      await uploadAvatar({ files: [new File([b], "face.jpg", { type: "image/jpeg" })] });
+    } catch (e) { notice("⚠️ " + e.message, 6000); }
   }
   async function refreshLearn() {
     try { applyLearn(await (await fetch("/api/learn/state")).json()); } catch (e) {}
@@ -1659,7 +1690,8 @@
         <button class="lmore" onclick="learnStep({ step: 'choose' })">選び直す</button>`;
     } else if (L.who === "self") {
       P.innerHTML = `<h2>あなたのことを教えてください</h2>
-        <button class="lcard primary" onclick="startInterview()">インタビューを始める<small>カメラに映りながら、質問に話して答えます。答えから人柄が育ちます</small></button>
+        <button class="lcard primary" onclick="startInterview()">インタビューを始める<small>カメラに映りながら、質問に話して答えます。答えから人柄が、録画から声と姿が育ちます</small></button>
+        <div id="recInfo"></div>
         <div class="ltools">
           <button class="lcard" onclick="openCamera('face')">姿: 自分の写真を撮る</button>
           <button class="lcard" onclick="location.href='/static/prep.html'">声: 動画か音声から学習</button>
@@ -1723,7 +1755,7 @@
   async function learnBack() {
     const nothing = L.step === "choose" && !L.mode;
     if (!nothing && !confirm("今回の学習をやめますか？\n学習を始める前のアバターに戻ります（ここで入れたものは使われません）")) return;
-    if (interview.on) await endInterview();
+    if (interview.on) await endInterview(false);
     await waitIdle();
     setControlsDisabled(true);
     notice("↩ 学習を始める前に戻しています...", 0);
@@ -1743,7 +1775,7 @@
     finally { setControlsDisabled(false); loadProgress(); }
   }
   async function learnSave() {
-    if (interview.on) await endInterview();
+    if (interview.on) await endInterview(false);
     try {
       let name = "";
       if (L.mode === "new") {  // 新しく作ったものは、一覧に新しいモデルとして足す
@@ -1760,20 +1792,71 @@
     } catch (e) { notice("⚠️ " + e.message, 8000); refreshLearn(); }
     loadProgress();
   }
-  // 自分を残す インタビュー: カメラの映像を右下に小さく出す（録画して声・顔に使うのは次の段階）
+  // 自分を残す インタビュー: カメラの映像を右下に小さく出し、答えている姿と声を録画する（2026-12-15）。
+  // 録画は インタビューを 終える で送り、声の学習（本人を選ぶ → 確かめ → 学習 → 使う）が自動で進む。顔は候補から1回押して選ぶ。
+  // アバターが話している間は録画を止める（アバターの声が本人の声に混ざらないように）
   let pipStream = null;
+  const REC = { mr: null, chunks: [], sec: 0, timer: null, quiet: 0 };
   async function startCamPip() {
+    const audio = { echoCancellation: true, noiseSuppression: true };
     try {
-      pipStream = await navigator.mediaDevices.getUserMedia({ video: true });
+      pipStream = await navigator.mediaDevices.getUserMedia({ video: true, audio });
+    } catch (e) {
+      try { pipStream = await navigator.mediaDevices.getUserMedia({ audio }); }  // カメラがなければ声だけ
+      catch (e2) { notice("⚠️ カメラとマイクを使えませんでした（録画なしで続けます）: " + e2.message, 6000); return; }
+    }
+    if (pipStream.getVideoTracks().length) {
       const v = document.getElementById("camPip");
-      v.srcObject = pipStream; v.classList.add("on");
-    } catch (e) { notice("⚠️ カメラを使えませんでした（カメラなしで続けます）: " + e.message, 6000); }
+      v.srcObject = new MediaStream(pipStream.getVideoTracks()); v.classList.add("on");
+    }
+    startRec();
   }
-  function stopCamPip() {
-    if (pipStream) pipStream.getTracks().forEach(t => t.stop());
-    pipStream = null;
+  function startRec() {
+    const hasVideo = pipStream.getVideoTracks().length > 0;
+    const types = hasVideo ? ["video/webm;codecs=vp8,opus", "video/webm", "video/mp4"] : ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"];
+    const mimeType = types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+    try { REC.mr = new MediaRecorder(pipStream, mimeType ? { mimeType } : {}); }
+    catch (e) { REC.mr = null; return; }
+    REC.chunks = []; REC.sec = 0; REC.quiet = 0;
+    REC.mr.ondataavailable = e => { if (e.data && e.data.size) REC.chunks.push(e.data); };
+    REC.mr.start(1000);
+    REC.mr.pause();  // 最初の質問をアバターが読むので、止めた状態から
+    REC.timer = setInterval(() => {  // アバターが話している間は止め、話し終えて 0.6秒たったら再開
+      const mr = REC.mr;
+      if (!mr || mr.state === "inactive") return;
+      if (talkBusy()) { REC.quiet = 0; if (mr.state === "recording") mr.pause(); return; }
+      REC.quiet += 0.2;
+      if (mr.state === "paused" && REC.quiet >= 0.6) mr.resume();
+      if (mr.state === "recording") REC.sec += 0.2;
+    }, 200);
+  }
+  // 録画を止める。send なら 学習に送る（学習画面の 戻る・保存 のときは送らない）
+  function stopCamPip(send = false) {
+    clearInterval(REC.timer); REC.timer = null;
+    const mr = REC.mr, sec = REC.sec;
+    REC.mr = null;
+    const done = new Promise(res => {
+      if (!mr || mr.state === "inactive") return res(null);
+      mr.onstop = () => res(new Blob(REC.chunks, { type: mr.mimeType || "video/webm" }));
+      mr.stop();
+    });
+    done.then(blob => {
+      if (pipStream) pipStream.getTracks().forEach(t => t.stop());
+      pipStream = null;
+      if (send && blob && sec >= 5 && L.active) sendRecording(blob);
+    });
     const v = document.getElementById("camPip");
     v.srcObject = null; v.classList.remove("on");
+  }
+  async function sendRecording(blob) {
+    const fd = new FormData();
+    fd.append("file", blob, blob.type.includes("mp4") ? "interview.mp4" : "interview.webm");
+    try {
+      const r = await fetch("/api/prep/recording", { method: "POST", body: fd });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "録画を送れませんでした");
+    } catch (e) { notice("⚠️ " + e.message, 6000); }
+    loadProgress(); refreshLearn();
   }
   // ホームの ＋: 見せたものを思い出として覚える（話している人を選んでいれば、その人の記憶に）
   // ホームで写真・資料を見せる（2026-12-15 山田さん: 会話の途中に知らせの文（ナレーター）は出さない。
