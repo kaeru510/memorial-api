@@ -737,29 +737,38 @@
     };
 
     recognition.onresult = (event) => {
-      let interim = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const transcript = event.results[i][0].transcript;
-        if (event.results[i].isFinal) {
-          finalTranscript += transcript;
-        } else {
-          interim += transcript;
-        }
-      }
+      const res = event.results;
+      VM.heard = Array.from(res).map(r => r[0].transcript).join("").replace(/\s/g, "");  // 音で止めたときに取り除く分
       if (VM.barge) {
         // 声で話すの聞き取りは、まだ本人の声と決まっていない状態で始める。
-        // アバターが返事を考えている・話している間: 本人が話し始めたと分かったら、アバターを止めてそのまま聞き続ける。
-        // スピーカーから出たアバター自身の声（話している文と同じ言葉）では止めない（2026-12-15）
-        if (talkBusy()) {
-          if (!isUserSpeech(finalTranscript + interim)) return;
-          cutTalk();
+        // 本人が話し始めたと分かったら（アバターが話していれば止めて）そのまま聞き続ける。
+        // スピーカーから出たアバター自身の声（返事と同じ言葉）は捨てる。話し終えた直後に残っている声も同じ（2026-12-15。
+        // 前は話し終えた瞬間からアバター自身の声を質問として送り、独り言の会話が続いた）。
+        // 聞き取りは続けたままなので、前に聞こえたアバターの声とまとめずに、変わった結果1つずつで確かめる
+        let hit = -1;
+        for (let i = event.resultIndex; i < res.length; i++) {
+          if (isUserSpeech(res[i][0].transcript)) { hit = i; break; }
         }
+        if (hit < 0) return;
+        if (talkBusy()) cutTalk();
         VM.barge = false;
+        // これより前はアバター自身の声なので使わない。Chrome は話し終わりで結果を1つにまとめ直す（番号がずれる）ので、
+        // 番号でなく文字で覚えて、あとで先頭から取り除く
+        VM.skip = Array.from(res).slice(0, hit).map(r => r[0].transcript).join("").replace(/\s/g, "");
         statusDot.className = "status-dot listening";
         statusText.innerText = "聞いています...";
       }
-      textInput.value = finalTranscript || interim;
+      let text = Array.from(res).map(r => r[0].transcript).join("");
+      if (VM.skip) {
+        text = text.replace(/\s/g, "");
+        let k = 0;
+        while (k < VM.skip.length && k < text.length && text[k] === VM.skip[k]) k++;
+        text = text.slice(k);
+      }
+      finalTranscript = text;
+      textInput.value = text.trim();
       if (VM.on) document.getElementById("voiceText").innerText = textInput.value;
+      voiceEndTimer();  // 話し終わり（1.2秒 何も聞こえない）で止めて送る
       if (interview.on) document.getElementById("liveAnswer").value = textInput.value;
       updateTyping();
     };
@@ -767,6 +776,7 @@
     recognition.onerror = () => stopRecognition();
 
     recognition.onend = () => {
+      clearTimeout(VM.endTimer);
       stopRecognition();
       if (VM.barge) {
         // アバターが話している間に聞いていたが、本人の声ではなかった（または何も聞こえなかった）→ 捨てて聞き直す
@@ -794,6 +804,8 @@
       recognition.stop();
     } else {
       textInput.value = "";
+      VM.skip = "";
+      recognition.continuous = true;  // マイクのボタン: 1回話したら終わる。読点の短い間では切らない（voiceEndTimer）
       try { recognition.start(); } catch (err) {}
     }
   }
@@ -820,13 +832,13 @@
 
   // ====================================================
   // 字幕を話す速さで出す（2026-12-15 山田さん: 文字が声より先に出るので、話している言葉と同じ速さで）。
-  // 区間の文字と声の区切りは少しずれる（Live の文字起こしは声と別に届く）ので、区間ごとではなく返事全体で
-  // 「届いた文字数 ÷ 届いた声の長さ」の速さを出し、話し終えた声の長さ × その速さ の文字まで出す。戻ることはない
+  // 区間の文字と声の区切りはずれる（Live の文字起こしは声と別に届く）ので、区間ごとではなく
+  // 話し終えた声の長さ × 1秒あたりの文字数（subCps、話し終えた返事から覚える）の文字まで出す。戻ることはない
   // ====================================================
   const SUB = { segs: [], text: "", shown: 0, show: false, timer: null };
   function subStart(show) {
     clearInterval(SUB.timer);
-    SUB.segs = []; SUB.text = ""; SUB.shown = 0; SUB.show = show;
+    SUB.segs = []; SUB.text = ""; SUB.shown = 0; SUB.show = show; SUB.cut = false;
     SUB.timer = show ? setInterval(subTick, 50) : null;
   }
   function subAdd(text) {
@@ -842,16 +854,23 @@
     if (e.ended) return e.dur;
     return e.v ? Math.min(e.dur, e.v.currentTime) : 0;
   }
+  // 1秒あたりの文字数。届いた文字と声の比で決めると、Live の文字が声より遅れて届いたとき（2〜5秒）に字幕も遅れ、
+  // 先に届いたときに先走った（2026-12-15 試験）。話し終えた返事（さえぎられていない）から覚えた速さで出す
+  let subCps = 6.0;
   function subHeard() {  // 今までに話した文字数
     const ctx = audioCtx;
     const now = ctx ? ctx.currentTime - (ctx.outputLatency || 0) - (ctx.baseLatency || 0) : 0;
-    let spoken = 0, total = 0, chars = 0;
-    for (const e of SUB.segs) {
-      spoken += subSpoken(e, now);
-      if (e.dur) { total += e.dur; chars += e.text.length; }
-    }
-    if (!total || !spoken) return SUB.shown;
-    return Math.max(SUB.shown, Math.min(SUB.text.length, Math.round(spoken * chars / total)));
+    let spoken = 0;
+    for (const e of SUB.segs) spoken += subSpoken(e, now);
+    if (!spoken) return SUB.shown;
+    return Math.max(SUB.shown, Math.min(SUB.text.length, Math.round(spoken * subCps)));
+  }
+  function subLearn() {  // 話し終えた返事の 文字数 ÷ 声の長さ で速さを覚え直す
+    let total = 0;
+    for (const e of SUB.segs) total += e.dur || 0;
+    if (SUB.cut || total < 2 || !SUB.text.length) return;
+    const r = SUB.text.length / total;
+    if (r > 2 && r < 12) subCps = 0.7 * subCps + 0.3 * r;  // 声だけ多い・文字だけ多い（Live の取りこぼし）返事は覚えない
   }
   function subTick() {
     const n = subHeard();
@@ -863,6 +882,7 @@
     clearInterval(SUB.timer);
     SUB.timer = null;
     if (!SUB.show) return;
+    subLearn();
     SUB.shown = SUB.text.length;
     subtitle.innerText = SUB.text;
     SUB.show = false;
@@ -912,6 +932,11 @@
     statusDot.className = "status-dot";
     statusText.innerText = "待機中";
     setControlsDisabled(false);
+    // 声で話す: 話している間の聞き取りにはアバター自身の声が残っていて、次に話した本人の言葉の頭がそれとまとめられて
+    // 捨てられることがある（2026-12-15 試験）。話し終えて 0.6 秒（反響が消えるまで）たっても本人の声がなければ聞き直す
+    if (VM.on && VM.barge) setTimeout(() => {
+      if (VM.on && VM.barge && isListening && !talkBusy()) recognition.abort();  // onend が聞き直す
+    }, 600);
   }
 
   // ====================================================
@@ -964,7 +989,7 @@
       if (buf) {
         const src = ctx.createBufferSource();
         src.buffer = buf;
-        src.connect(ctx.destination);
+        src.connect(DT.bus(ctx));  // スピーカーへ（本人の声との見分けにも使う）
         schedSources.push(src);
         src.start(t);
       }
@@ -1062,7 +1087,7 @@
     segQueue.forEach(q => URL.revokeObjectURL(q.url));
     segQueue = [];
     talkVideos.forEach(v => v.pause());
-    if (SUB.show) { SUB.text = heard ? heard + "…" : ""; SUB.shown = SUB.text.length; }
+    if (SUB.show) { SUB.text = heard ? heard + "…" : ""; SUB.shown = SUB.text.length; SUB.cut = true; }
     if (schedMode) endScheduled(); else finishTalk();
     const told = key ? fetch("/api/turn_cut", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -1071,16 +1096,123 @@
     told.finally(() => { if (ctl) ctl.abort(); });
   }
   // 本人の声か（スピーカーから出たアバター自身の声を拾ったのではないか）。
-  // 2文字より短いものは数えない。聞こえた言葉の 6割以上が今の返事の文と同じ並び（2文字ずつ）なら、アバター自身の声とみなす
+  // 2文字より短いもの（アバターが話している間は3文字より短いもの。反響の聞き始めを 山芋 などと聞き違えて止まった）は数えない。
+  // 聞こえた言葉の 6割以上が今の返事の文と同じ並び（2文字ずつ）なら、アバター自身の声とみなす。
+  // 返事の文（Live の文字起こし）は声より遅れて届くので、聞こえた言葉の始まり（4〜6文字）が返事の文とほぼ同じなら、
+  // 続きはまだ文字が届いていない返事とみなす（2026-12-15 反響の試験で、文字の先の言葉を本人の声として止まった）
   function isUserSpeech(t) {
     const s = (t || "").replace(/[\s、。！？!?,.・…ー]/g, "");
-    if (s.length < 2) return false;
+    if (s.length < (talkBusy() ? 3 : 2)) return false;
     const reply = SUB.text.replace(/[\s、。！？!?,.・…ー]/g, "");
     if (!reply) return true;
-    let same = 0;
-    for (let i = 0; i < s.length - 1; i++) if (reply.includes(s.slice(i, i + 2))) same++;
-    return same / (s.length - 1) < 0.6;
+    const same = n => { let k = 0; for (let i = 0; i < n - 1; i++) if (reply.includes(s.slice(i, i + 2))) k++; return k; };
+    if (same(s.length) / (s.length - 1) >= 0.6) return false;
+    // アバターの声を流している（流し終えて間もない）ときは、音でも確かめる（下の DT）。
+    // 本人の声らしい音がなければ、聞き違えた反響（お鍋 → をなれ など）とみなす
+    const v = DT.userVoice();
+    if (v !== null) return v;
+    const head = Math.min(s.length, 6);
+    if (head >= 4 && same(head) / (head - 1) >= 0.8) return false;
+    return true;
   }
+
+  // ====================================================
+  // 本人の声か、スピーカーから戻ったアバターの声かを音で見分ける（2026-12-15）。
+  // 流している声とマイクの音を 30ms ごとに周波数の帯（200〜4000Hz を16）で比べる。マイクに入るアバターの声の大きさは
+  // 流した声 × 戻りの割合（帯ごとに、アバターだけが話している間に覚える）。それを大きく超える帯が多いときが本人の声。
+  // エコー消しが効いていれば戻りの割合が小さくなるだけで、同じように働く。
+  // userVoice(): 直近 1.5 秒に本人の声らしい音が合わせて 0.25 秒以上あったか。アバターの声を流していない（1秒以上前に
+  // 流し終えた）ときや、マイク・流す声を調べられないときは null（文字だけで決める）
+  // ====================================================
+  function bargeByVoice() {
+    cutTalk();
+    VM.barge = false;
+    VM.skip = VM.heard || "";  // ここまでに聞こえた言葉はアバター自身の声
+    statusDot.className = "status-dot listening";
+    statusText.innerText = "聞いています...";
+  }
+  const DT = {
+    out: null, outAn: null, micAn: null, micTrack: null, timer: null,
+    hist: [], ratios: [], g: null, floor: null, flags: [], lastOut: -1e9,
+    BANDS: 16, LO: 200, HI: 4000,
+    bus(ctx) {  // アバターの声はここを通してスピーカーへ
+      if (!this.out || this.out.context !== ctx) {
+        this.out = ctx.createGain();
+        this.out.connect(ctx.destination);
+        this.outAn = ctx.createAnalyser();
+        this.outAn.fftSize = 1024; this.outAn.smoothingTimeConstant = 0;
+        this.out.connect(this.outAn);
+      }
+      return this.out;
+    },
+    watch(ctx, track) {  // マイクを見始める
+      if (!track || this.micTrack === track) return;
+      try {
+        this.micAn = ctx.createAnalyser();
+        this.micAn.fftSize = 1024; this.micAn.smoothingTimeConstant = 0;
+        ctx.createMediaStreamSource(new MediaStream([track])).connect(this.micAn);
+        this.micTrack = track;
+        this.bus(ctx);
+        this.hist = []; this.ratios = []; this.flags = []; this.g = null; this.floor = null;
+        clearInterval(this.timer);
+        this.timer = setInterval(() => this.tick(), 30);
+      } catch (e) { this.micAn = null; this.micTrack = null; }
+    },
+    stop() { clearInterval(this.timer); this.timer = null; this.micAn = null; this.micTrack = null; },
+    bands(an) {
+      const n = an.frequencyBinCount, db = new Float32Array(n);
+      an.getFloatFrequencyData(db);
+      const hz = an.context.sampleRate / an.fftSize, out = new Array(this.BANDS).fill(0);
+      for (let b = 0; b < this.BANDS; b++) {
+        const lo = Math.floor(this.LO * Math.pow(this.HI / this.LO, b / this.BANDS) / hz);
+        const hi = Math.max(lo + 1, Math.floor(this.LO * Math.pow(this.HI / this.LO, (b + 1) / this.BANDS) / hz));
+        for (let i = lo; i < hi && i < n; i++) out[b] += Math.pow(10, db[i] / 10);
+      }
+      return out;
+    },
+    tick() {
+      if (!this.micAn || !this.outAn) return;
+      const now = performance.now();
+      const P = this.bands(this.outAn), M = this.bands(this.micAn);
+      // 戻ってくるまでの遅れは機械でちがう（0.05〜0.3秒）ので、直近 0.45 秒の流した声の一番大きいところで見る
+      this.hist.push(P); if (this.hist.length > 15) this.hist.shift();
+      const Pm = P.map((_, b) => Math.max(...this.hist.map(h => h[b])));
+      const loud = Pm.reduce((a, x) => a + x, 0);
+      if (!this.floor) this.floor = M.slice();
+      if (!this.g) this.g = new Array(this.BANDS).fill(1);  // 最初は戻りが大きい（エコー消しなし）と考えて慎重に
+      const playing = loud > 1e-7;
+      if (playing) this.lastOut = now;
+      let over = 0;
+      // 静かなときの音（雑音）の平均（アバターが話していないときに覚える）。帯が狭いと 30ms ごとの揺れが大きいので、
+      // 平均の 10 倍を超えたら音があるとする
+      for (let b = 0; b < this.BANDS; b++) if (M[b] > 4 * this.g[b] * Pm[b] + 10 * this.floor[b]) over++;
+      if (!playing) for (let b = 0; b < this.BANDS; b++)  // 小さい方へは速く、大きい方へはゆっくり（本人の声で上げすぎない）
+        this.floor[b] = M[b] < this.floor[b] ? 0.9 * this.floor[b] + 0.1 * M[b] : 0.99 * this.floor[b] + 0.01 * M[b];
+      if (playing) {
+        // 戻りの割合 = アバターが話している直近 5 秒の（マイク ÷ 流した声）の 90% 点。
+        // 反響の遅れのすき間で小さく見積もらないよう大きい方を使う。本人が話し始めても、最初は前の値で決まる
+        this.ratios.push(M.map((m, b) => Pm[b] > 1e-9 ? Math.min(m / Pm[b], 4) : 0));
+        if (this.ratios.length > 166) this.ratios.shift();
+        if (this.ratios.length >= 10) {
+          for (let b = 0; b < this.BANDS; b++) {
+            const s = this.ratios.map(r => r[b]).sort((x, y) => x - y);
+            this.g[b] = s[Math.floor(s.length * 0.9)];
+          }
+        }
+      }
+      this.flags.push([now, over >= 4]);
+      while (this.flags.length && now - this.flags[0][0] > 1500) this.flags.shift();
+      // アバターが話している間に本人らしい音が 0.4 秒分たまったら、言葉を待たずに止める。反響が大きいと
+      // 聞き取りが本人の言葉を文字にしない（アバターの声に埋もれる）ことがあり、文字で決めると 2 秒以上かかった
+      if (VM.on && VM.barge && schedMode && talkBusy() && this.flags.filter(f => f[1]).length * 30 >= 400) bargeByVoice();
+    },
+    userVoice() {
+      if (!this.micAn || !this.outAn) return null;
+      if (talkBusy() && !schedMode) return null;  // 声を動画の音で流している（今までの方式）→ 調べられない
+      if (performance.now() - this.lastOut > 1000) return null;
+      return this.flags.filter(f => f[1]).length * 30 >= 250;
+    },
+  };
 
   talkVideos.forEach(v => v.addEventListener("ended", () => {
     if (schedMode) return;  // 声つき区間は schedTick が切り替える
@@ -2053,29 +2185,60 @@
   // 声で話す（2026-12-15）: マイクを入れたまま、話す → 返事を聞く → また話す。終わる でホームの入力箱に戻る
   // ====================================================
   // barge = この聞き取りが本人の声だとまだ決まっていない（アバターが話している間は、本人と分かったら止める）
-  const VM = { on: false, muted: false, barge: false };
-  function startVoice() {
+  // skip = 聞き取りの先頭にあるアバター自身の声（本人の声の前。取り除く）、endTimer = 話し終わりを待つタイマー、
+  // mic = エコー消しを入れたマイク（聞き取りに渡す。なければブラウザの聞き取りが自分でマイクを開く）
+  const VM = { on: false, muted: false, barge: false, skip: "", heard: "", endTimer: null, mic: null };
+  const VOICE_END_MS = 1200;  // 最後の言葉から この間 何も聞こえなければ話し終わり（短い間で質問を切らない。0.8秒では 〜の？ のあとの間で切れた。2026-12-15）
+  function voiceEndTimer() {
+    clearTimeout(VM.endTimer);
+    if (VM.barge || !textInput.value.trim()) return;
+    VM.endTimer = setTimeout(() => { if (isListening) recognition.stop(); }, VOICE_END_MS);  // 止めると onend が送る
+  }
+  async function voiceMic() {
+    // ブラウザの聞き取りは、自分でマイクを開くとエコー消しが効かない恐れがある（スピーカーのアバターの声を拾って
+    // 自分で止まる・独り言を続ける）。エコー消しを入れたマイクを開いて渡す（Chrome 新しい版の start(track)）
+    if (VM.mic && VM.mic.readyState === "live") return VM.mic;
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      VM.mic = s.getAudioTracks()[0];
+      DT.watch(ensureAudioCtx(), VM.mic);  // 本人の声と反響の見分けを始める
+    } catch (e) { VM.mic = null; }
+    return VM.mic;
+  }
+  async function startVoice() {
     if (!recognition) { notice("このブラウザでは声で話せません（Chrome か Edge で開いてください）", 6000); return; }
     ensureAudioCtx();
     VM.on = true; VM.muted = false;
     document.getElementById("voiceBar").classList.remove("quiet");
     document.body.classList.add("voice");
+    await voiceMic();
     voiceListen();
   }
   function voiceListen() {
     // アバターが考えている・話している間も聞く（2026-12-15 割り込み。前は話し終わるまで待っていた）
     if (!VM.on || VM.muted || isListening) return;
     VM.barge = true;
+    VM.skip = ""; VM.heard = "";
+    clearTimeout(VM.endTimer);
     textInput.value = "";
     document.getElementById("voiceText").innerText = "";
-    try { recognition.start(); } catch (e) {}  // 始まりかけのときは二重に始めない
+    recognition.continuous = true;  // 話し終わりはこちらで決める（voiceEndTimer）
+    try {
+      if (VM.mic && VM.mic.readyState === "live") {
+        try { recognition.start(VM.mic); }
+        catch (e) { if (e.name === "InvalidStateError") throw e; VM.mic = null; recognition.start(); }  // マイクを渡せない版
+      } else recognition.start();
+    } catch (e) {}  // 始まりかけのときは二重に始めない
   }
   function endVoice() {
     VM.on = false;
+    clearTimeout(VM.endTimer);
     document.body.classList.remove("voice");
     textInput.value = "";
     document.getElementById("voiceText").innerText = "";
     if (isListening && recognition) recognition.abort();
+    if (VM.mic) { VM.mic.stop(); VM.mic = null; }  // マイクを閉じる
+    DT.stop();
     updateTyping();
   }
   function toggleVoiceMute() {
