@@ -1684,19 +1684,40 @@
     v.srcObject = null; v.classList.remove("on");
   }
   // ホームの ＋: 見せたものを思い出として覚える（話している人を選んでいれば、その人の記憶に）
+  // ホームで写真・資料を見せる（2026-12-15 山田さん: 会話の途中に知らせの文（ナレーター）は出さない。
+  // アバターが 見てみるね と言ってから、写真のことを自分の言葉で話す。思い出への記録は裏で黙ってする）
+  const LOOK_WORDS = { image: ["見てみるね", "どれどれ、見せて", "お、見てみるね"], doc: ["読んでみるね", "どれどれ、読んでみるね"] };
   async function sendMemory(f) {
-    const note = prompt(f.type.startsWith("image/") ? "この写真の説明（いつ・どこで・誰と、など。なくても可）" : "このファイルの説明（なくても可）", "");
+    const isImg = f.type.startsWith("image/");
+    const note = prompt(isImg ? "この写真の説明（いつ・どこで・誰と、など。なくても可）" : "このファイルの説明（なくても可）", "");
     if (note === null) return;
+    closeMenus();
     const fd = new FormData();
     fd.append("file", f); fd.append("note", note);
     fd.append("speaker_id", document.getElementById("speakerSelect").value || "guest");
-    notice(`💭 「${f.name}」を見ています...`, 0);
-    try {
-      const r = await fetch("/api/memory/material", { method: "POST", body: fd });
+    // 読み取り（思い出への記録も同時に）は、アバターが 見てみるね と言っている間に進める
+    const looked = fetch("/api/memory/material", { method: "POST", body: fd }).then(async r => {
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || "覚えられませんでした");
-      notice("💭 思い出として覚えました（姿・声・人柄は変わりません）:\n" + d.added.map(x => "・" + x).join("\n"), 8000);
-    } catch (e) { notice("⚠️ " + e.message); }
+      return d.added || [];
+    });
+    looked.catch(() => {});
+    await waitIdle();
+    const words = LOOK_WORDS[isImg ? "image" : "doc"];
+    await runTurn({ message: words[Math.floor(Math.random() * words.length)], mode: "say" }, { quiet: true });
+    let added;
+    try { added = await looked; }
+    catch (e) {
+      console.error(e);
+      await waitIdle();
+      await runTurn({ message: isImg ? "ごめんね、うまく見られなかった。もう一回見せてくれる？" : "ごめんね、うまく読めなかった。もう一回見せてくれる？", mode: "say" }, { quiet: true });
+      return;
+    }
+    // 見えたことと相手の言葉を、相手の発言として渡す（ファイル名や「見せてくれたもの（…）」の行は渡さない）
+    const seen = added.filter(x => !x.startsWith("見せてくれたもの（")).join(" / ");
+    const msg = `（${isImg ? "写真" : "資料"}を見せてくれた。${isImg ? "写っているもの" : "書いてあること"}: ${seen}）` + (note.trim() ? note.trim() : "");
+    await waitIdle();
+    await runTurn({ message: msg, mode: "chat" });
   }
   refreshLearn();
 
