@@ -69,6 +69,8 @@
     .status-badge { position: absolute; top: 12px; left: 12px; z-index: 10; background: rgba(19,19,20,.7); backdrop-filter: blur(8px);
                     padding: 6px 12px; border-radius: 16px; font-size: 12px; color: var(--text2); display: flex; align-items: center; gap: 8px; }
     .status-badge.idle { display: none; }
+    /* 2026-12-15 山田さん: 考え中・お話し中 などの表示は、急に現実に引き戻されるので出さない（声で話すの聞いている印は下のマイクの波で分かる） */
+    .status-badge { display: none !important; }
     .status-dot { width: 8px; height: 8px; border-radius: 50%; background-color: #6dd58c; }
     .status-dot.listening { background-color: #f2b8b5; animation: pulse 0.8s infinite alternate; }
     .status-dot.thinking { background-color: #fdd663; animation: pulse 1s infinite alternate; }
