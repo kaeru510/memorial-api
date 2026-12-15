@@ -446,6 +446,17 @@ app = FastAPI(title="LipSync AI Chat API", dependencies=[Depends(verify_credenti
 os.makedirs(STATIC_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
+
+@app.middleware("http")
+async def no_stale_pages(request, call_next):
+    """画面（html・js）はブラウザに毎回確かめさせる（変わっていなければ 304 で中身は送らない）。
+    アプリを直したあとも、ブラウザが前の画面を使い続けていた（2026-12-15 試験で見つけた）"""
+    res = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.endswith((".html", ".js", ".css")):
+        res.headers["Cache-Control"] = "no-cache"
+    return res
+
 class ChatRequest(BaseModel):
     message: str
 
@@ -876,7 +887,8 @@ threading.Thread(target=poll_colab_tts, daemon=True).start()
 prep.init(get_url=fetch_latest_colab_url, headers=TUNNEL_HEADERS, upload_model=upload_vc_model,
           vc_dir=os.path.dirname(VC_MODEL_PATH), topic=NTFY_TOPIC,
           tts=lambda text: synthesize_speech(text, wait_sec=60),
-          colab_status=lambda: {"connected": colab_tts_ready, "vc_ready": colab_vc_ready})
+          colab_status=lambda: {"connected": colab_tts_ready, "vc_ready": colab_vc_ready},
+          current_model=models.current_id)
 app.include_router(prep.router)
 
 # アバターの書き出し・読み込み（/static/avatar.html）: 別の PC で同じアバターを動かすため

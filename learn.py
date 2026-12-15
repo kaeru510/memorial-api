@@ -23,6 +23,7 @@ from pydantic import BaseModel
 import brain
 import models
 import prep
+import undo_log
 
 router = APIRouter()
 CFG = {}
@@ -248,6 +249,12 @@ def learn_cancel():
             changed.append("顔")
         os.rename(ck, _unique("取り消した_"))
         _keep_old("取り消した_")
+        if s.get("started"):  # 学習画面の間の変更の ↶ の記録は、もう戻したので消す（残すと ↶ で取り消した中身に戻せてしまう）
+            for e in undo_log.drop_since(s["started"]):
+                b = e.get("backup") or ""
+                if e.get("kind") == "voice" and os.path.basename(b).startswith("seedvc_live_前_") and os.path.isdir(b):
+                    shutil.rmtree(b, ignore_errors=True)  # 声の控えは 338MB ある。中身は学習画面に入る前の声（控えにある）と同じ
+            brain.drop_history_since(s["started"])
         _save_state({"active": False})
         print(f"🎓 学習画面を取り消しました: {'・'.join(changed) or '変更なし'}")
         msg = (f"学習を始める前に戻しました（{'・'.join(changed)}）" if changed else "学習画面を閉じました（変えたものはありません）")
@@ -275,6 +282,8 @@ def learn_save(req: SaveRequest | None = None):
             _keep_old("保存する前_")
         mode = state().get("mode")
         mid = models.after_learn_save("new" if mode == "new" else "grow", (req.name if req else "") or "")
+        if prep.S.get("auto") and mid:  # 録画からの学習の途中で保存した（新しく作ったなら、学習した声は新しいモデルのもの）
+            prep.S["model"] = mid
         _save_state({"active": False})
         print(f"🎓 学習したものを保存しました（モデル {mid}）")
         return {"message": "保存しました。ホームの話し相手が新しくなりました"}

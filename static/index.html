@@ -1755,7 +1755,7 @@
   async function learnBack() {
     const nothing = L.step === "choose" && !L.mode;
     if (!nothing && !confirm("今回の学習をやめますか？\n学習を始める前のアバターに戻ります（ここで入れたものは使われません）")) return;
-    if (interview.on) await endInterview(false);
+    if (interview.on) await endInterview(false);  // 戻る: 録画は使わない
     await waitIdle();
     setControlsDisabled(true);
     notice("↩ 学習を始める前に戻しています...", 0);
@@ -1775,7 +1775,7 @@
     finally { setControlsDisabled(false); loadProgress(); }
   }
   async function learnSave() {
-    if (interview.on) await endInterview(false);
+    if (interview.on) await endInterview(true);  // 保存の前に答えていた分の録画も学習に使う
     try {
       let name = "";
       if (L.mode === "new") {  // 新しく作ったものは、一覧に新しいモデルとして足す
@@ -1832,6 +1832,7 @@
   }
   // 録画を止める。send なら 学習に送る（学習画面の 戻る・保存 のときは送らない）
   function stopCamPip(send = false) {
+    send = send && L.active;  // 止めた時点で学習画面にいたら送る（保存のあとに録画ができあがっても送る）
     clearInterval(REC.timer); REC.timer = null;
     const mr = REC.mr, sec = REC.sec;
     REC.mr = null;
@@ -1843,7 +1844,7 @@
     done.then(blob => {
       if (pipStream) pipStream.getTracks().forEach(t => t.stop());
       pipStream = null;
-      if (send && blob && sec >= 5 && L.active) sendRecording(blob);
+      if (send && blob && sec >= 5) sendRecording(blob);
     });
     const v = document.getElementById("camPip");
     v.srcObject = null; v.classList.remove("on");

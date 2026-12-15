@@ -228,6 +228,17 @@ def latest_history_stamp():
     return names[-1][:15] if names else None
 
 
+def drop_history_since(t):
+    """t より後に作った前の版を消す（学習画面の 戻る で人柄を入る前に戻したので、その間の版は ↶ に出さない）"""
+    with _lock:
+        if not os.path.isdir(HISTORY_DIR):
+            return 0
+        gone = [n for n in os.listdir(HISTORY_DIR) if n[:15] >= t]
+        for n in gone:
+            os.remove(os.path.join(HISTORY_DIR, n))
+        return len(gone)
+
+
 def undo():
     """人物設定を1つ前の版に戻す。戻せたら新しい設定、前の版がなければ None"""
     with _lock:

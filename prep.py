@@ -180,7 +180,7 @@ def _start_from_recordings():
             return False
         S.clear()
         S.update(job=time.strftime("%Y%m%d_%H%M%S"), step="analyzing", detail="インタビューの録画をつないでいます",
-                 auto=True, video_name=f"インタビューの録画 {len(recs)}本")
+                 auto=True, video_name=f"インタビューの録画 {len(recs)}本", model=CFG["current_model"]() if CFG.get("current_model") else None)
         os.makedirs(job_dir(), exist_ok=True)
         save()
     def work():
@@ -381,8 +381,13 @@ def train_worker(steps):
                     ja=os.path.exists(os.path.join(jdir, "test_ja.wav")) and out_name != "test_ja.wav")
         set_step("trial", "試しの声を聞いて、使うか戻すかを決めてください（いまアプリは試しの声で話します）",
                  test=test, train={**S.get("train", {}), "minutes": round((time.time() - t0) / 60, 1)})
-        if S.get("auto"):  # 学習画面の中なので、そのまま使う（いやなら学習画面の 戻る で全部取り消せる）
-            prep_accept()
+        if S.get("auto"):  # 録画を撮ったモデルのままなら、そのまま使う（学習画面の中なら 戻る で全部取り消せる）
+            if CFG.get("current_model") and S.get("model") != CFG["current_model"]():
+                S["trial"] = False
+                set_step("checked", "学習している間にモデルが替わったので、この声は使いませんでした")
+                threading.Thread(target=restore_colab, daemon=True).start()
+            else:
+                prep_accept()
     except Exception as e:
         S["trial"] = False
         set_step("checked" if S.get("checks") else "error", f"学習できませんでした: {e}")
@@ -419,7 +424,9 @@ def prep_accept():
             raise HTTPException(409, "試しの声がありません")
         vc_dir, tdir = CFG["vc_dir"], os.path.join(job_dir(), "trained")
         backup = None
-        if os.path.isdir(vc_dir) and os.listdir(vc_dir):
+        # 録画からの自動の学習では、別の控えを作らない（学習画面に入る前の声は学習画面の控えにあり、戻る で戻る。
+        # インタビューのたびに 338MB の控えが増えていた。2026-12-15）
+        if not S.get("auto") and os.path.isdir(vc_dir) and os.listdir(vc_dir):
             backup = f"{vc_dir}_前_{time.strftime('%Y%m%d_%H%M%S')}"
             shutil.copytree(vc_dir, backup)
         os.makedirs(vc_dir, exist_ok=True)

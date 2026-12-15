@@ -47,6 +47,16 @@ def latest():
     return entries[-1] if entries else None
 
 
+def drop_since(t):
+    """t（"YYYYmmdd_HHMMSS"）より後の記録を消して、消した記録を返す（学習画面の 戻る で、その間の変更をなかったことにする）"""
+    with _lock:
+        entries = _read()
+        keep = [e for e in entries if e.get("t", "") < t]
+        if len(keep) != len(entries):
+            _write(keep)
+        return [e for e in entries if e.get("t", "") >= t]
+
+
 def drop(entry):
     """戻し終わった（または控えが消えていて戻せない）記録を消す"""
     with _lock:
