@@ -1125,6 +1125,8 @@ def chat_stream(req: ChatStreamRequest):
                         f.cancel()  # まだ始まっていない仕事は取り消す
                     break
                 mp4 = video_future.result()
+                if turn_is_cut(turn):  # できるのを待っている間にさえぎられた
+                    break
                 print(f"📤 [区間{i + 1} 送信] ({time.time() - total_start:.2f}秒)")
                 yield json.dumps({
                     "type": "segment",
