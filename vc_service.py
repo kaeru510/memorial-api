@@ -33,7 +33,8 @@ import numpy as np
 SVC_DIR, CKPT, REF_WAV = sys.argv[1:4]
 PORT = int(sys.argv[4]) if len(sys.argv) > 4 else 7870
 SETTINGS_PATH = sys.argv[5] if len(sys.argv) > 5 else ""
-S = {"mode": "rt", "config": "configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml", "steps": 6, "cfg": 0.0, "prompt_sec": 6.0}
+DEFAULTS = {"mode": "rt", "config": "configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml", "steps": 6, "cfg": 0.0, "prompt_sec": 6.0}
+S = dict(DEFAULTS)
 if SETTINGS_PATH and os.path.exists(SETTINGS_PATH):
     S.update(json.load(open(SETTINGS_PATH, encoding="utf-8")))
 STEPS, CFG, PROMPT_SEC = int(S["steps"]), float(S["cfg"]), float(S["prompt_sec"])
@@ -55,7 +56,10 @@ if S["mode"] == "fast":
         SimpleNamespace(f0_condition=False, checkpoint=CKPT, config=S["config"], fp16=True))
     SR = mel_args["sampling_rate"]
 
-    with torch.no_grad():  # 見本の声の準備（1回だけ）
+    @torch.no_grad()
+    def prepare_ref():
+        """見本の声の準備（起動時と差し替えのときに1回だけ）"""
+        global _mel2, _style2, _prompt
         _ref = torch.tensor(librosa.load(REF_WAV, sr=SR)[0][: int(SR * PROMPT_SEC)]).float().to(dev)[None]
         _r16 = torchaudio.functional.resample(_ref, SR, 16000)
         _mel2 = mel_fn(_ref)
@@ -63,6 +67,15 @@ if S["mode"] == "fast":
         _style2 = campplus((_feat2 - _feat2.mean(0, keepdim=True)).unsqueeze(0))
         _prompt = model.length_regulator(semantic_fn(_r16), ylens=torch.LongTensor([_mel2.size(2)]).to(dev),
                                          n_quantizers=3, f0=None)[0]
+
+    def load_weights():
+        """学習した重みだけを読み直す（土台のモデル・聞き取り・声の部品はそのまま）"""
+        from modules.commons import load_checkpoint
+        load_checkpoint(model, None, CKPT, load_only_params=True, ignore_modules=[], is_distributed=False)
+        for k in model:
+            model[k].eval()
+
+    prepare_ref()
 
     @torch.no_grad()
     def convert(x):
@@ -87,13 +100,25 @@ elif S["mode"] == "v2":
     vcw.load_checkpoints(cfm_checkpoint_path=None if S.get("zero_shot") else CKPT)  # AR は使わないが、読み込みの都合で元の重みを読む
     vcw.to(dev).eval()
     SR = vcw.sr
-    with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.float16):  # 見本の声の準備（1回だけ）
-        _ref = torch.tensor(librosa.load(REF_WAV, sr=SR)[0][: int(SR * min(PROMPT_SEC, 25))]).float().to(dev)[None]
-        _r16 = torchaudio.functional.resample(_ref, SR, 16000)
-        _mel2 = vcw.mel_fn(_ref)
-        _style2 = vcw.compute_style(_r16)
-        _prompt = vcw.cfm_length_regulator(vcw._process_content_features(_r16, is_narrow=False),
-                                           ylens=torch.LongTensor([_mel2.size(2)]).to(dev))[0]
+
+    @torch.no_grad()
+    def prepare_ref():
+        """見本の声の準備（起動時と差し替えのときに1回だけ）"""
+        global _mel2, _style2, _prompt
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            _ref = torch.tensor(librosa.load(REF_WAV, sr=SR)[0][: int(SR * min(PROMPT_SEC, 25))]).float().to(dev)[None]
+            _r16 = torchaudio.functional.resample(_ref, SR, 16000)
+            _mel2 = vcw.mel_fn(_ref)
+            _style2 = vcw.compute_style(_r16)
+            _prompt = vcw.cfm_length_regulator(vcw._process_content_features(_r16, is_narrow=False),
+                                               ylens=torch.LongTensor([_mel2.size(2)]).to(dev))[0]
+
+    def load_weights():
+        """学習した CFM だけを読み直す（同じ形のモデルなので、そのまま上書きできる）"""
+        vcw.load_checkpoints(cfm_checkpoint_path=None if S.get("zero_shot") else CKPT)
+        vcw.to(dev).eval()
+
+    prepare_ref()
 
     @torch.no_grad()
     def convert(x):
@@ -118,6 +143,7 @@ else:
     SR = model_set[-1]["sampling_rate"]
     ZC = SR // 50
     ref = librosa.load(REF_WAV, sr=SR)[0]
+    load_weights = prepare_ref = None  # この形は差し替えに対応しない（立ち上げ直す）
 
     def convert(x):
         """かたまり全体を一度に変換（最後に 20ms の無音を足すのは、custom_infer が末尾 0 コマだと空を返すため）"""
@@ -128,6 +154,25 @@ else:
             w = rt.custom_infer(model_set, ref, REF_WAV, torch.from_numpy(x16).cuda(), len(x16), 0, 1, n // ZC,
                                 STEPS, CFG, PROMPT_SEC, 0.0)
         return w.float().cpu().numpy()
+
+
+def swap():
+    """止めずに声を差し替える（2026-12-15）。同じ形（mode・config）のモデルのときだけ。
+    立ち上げ直すと土台のモデルの読み込みからやり直しで約1分かかっていた。成功なら None、できなければ理由"""
+    global STEPS, CFG, PROMPT_SEC
+    new = dict(DEFAULTS)
+    if SETTINGS_PATH and os.path.exists(SETTINGS_PATH):
+        new.update(json.load(open(SETTINGS_PATH, encoding="utf-8")))
+    if load_weights is None or new["mode"] != S["mode"] or new.get("config") != S.get("config"):
+        return "形の違うモデル"
+    with lock:  # 差し替えの間の変換は待たせる
+        S.clear()
+        S.update(new)
+        STEPS, CFG, PROMPT_SEC = int(S["steps"]), float(S["cfg"]), float(S["prompt_sec"])
+        load_weights()
+        prepare_ref()
+    convert((np.random.default_rng(0).standard_normal(int(1.5 * SR)) * 0.05).astype(np.float32))  # 動くか確かめる
+    return None
 
 
 # 準備運転: 実際に来る長さ（直前の声＋かたまり＋はみ出しで 0.3〜4.6秒）をひと通り変換しておく。
@@ -159,6 +204,16 @@ class H(BaseHTTPRequestHandler):
             self._send(404, b"", "text/plain")
 
     def do_POST(self):
+        if self.path == "/swap":
+            try:
+                t = time.time()
+                why = swap()
+                if why:
+                    return self._send(409, why.encode(), "text/plain")
+                print(f"🎙️ 声を差し替えました（{time.time() - t:.1f}秒, {S.get('id')}）", flush=True)
+                return self._send(200, json.dumps({"ok": True, "sec": time.time() - t}).encode(), "application/json")
+            except Exception as e:  # 途中で失敗したら中身が混ざっているかもしれない → 呼んだ側が立ち上げ直す
+                return self._send(500, f"{type(e).__name__}: {e}".encode(), "text/plain")
         if self.path != "/convert":
             return self._send(404, b"", "text/plain")
         try:

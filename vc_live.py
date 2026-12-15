@@ -116,6 +116,28 @@ def _start_service():
         _step(f"変換サービスが起動しませんでした（ログ: {LOG}）")
 
 
+def _swap_or_start():
+    """声を入れ替えたあと: 動いている変換サービスに中身だけ差し替えてもらう（数秒〜十数秒）。
+    形の違うモデル・失敗・止まっているときは、今まで通り立ち上げ直す（約1分）。2026-12-15"""
+    with _lock:
+        alive = _proc is not None and _proc.poll() is None and state.get("ready") and not _paused["on"]
+        if alive:
+            state["ready"] = False
+            _step("声を差し替え中...")
+            t = time.time()
+            try:
+                r = requests.post(f"{URL}/swap", timeout=180)
+                if r.ok:
+                    m = requests.get(f"{URL}/status", timeout=5).json()  # 名札は実際に読み込んだ声のもの（続けて切り替えられても混ざらない）
+                    state.update(ready=True, model=m, model_id=m.get("id"))
+                    _step(f"準備完了（差し替え {time.time() - t:.1f}秒）")
+                    return
+                _step(f"差し替えできないので立ち上げ直します: {r.text[:80]}")
+            except Exception as e:
+                _step(f"差し替えに失敗したので立ち上げ直します: {e}")
+    _start_service()
+
+
 def _store_dir(vid):
     vid = "".join(c for c in str(vid or "") if c.isalnum() or c in "-_.")
     return os.path.join(STORE, vid) if vid and vid not in (".", "..") else None
@@ -319,7 +341,7 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
         if state.get("model_id") == id and state.get("ready"):
             return {"ok": True, "same": True}
         _put_active(d)
-        threading.Thread(target=_start_service, daemon=True).start()
+        threading.Thread(target=_swap_or_start, daemon=True).start()
         print(f"🎙️ [声変換] 置き場の声に入れ替えました: {id}", flush=True)
         return {"ok": True}
 
@@ -366,7 +388,7 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
                         os.remove(f"{DRIVE_VC}/{name}")
             except Exception as e:
                 print(f"⚠️ [声変換] Drive への保存をスキップ: {e}", flush=True)
-        threading.Thread(target=_start_service, daemon=True).start()
+        threading.Thread(target=_swap_or_start, daemon=True).start()
         return {"ok": True}
 
     @api_app.post("/api/vc/train")

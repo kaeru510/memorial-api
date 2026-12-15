@@ -213,11 +213,22 @@ def _send_to_gpu(mid, gen):
 
 
 def _send(mid, gen):
+    """顔と声を同時に送る（2026-12-15: 顔の約8秒を待ってから声を入れ替えていたのをやめる）"""
     url = CFG["colab_url"]()
     latest = lambda: state["gen"] == gen
+    voice = None
+    if url and not (CFG.get("voice_on_gpu") and CFG["voice_on_gpu"]()):  # GPU にもう同じ声があれば送らない
+        def send_voice():
+            try:
+                if latest():
+                    CFG["upload_voice"](url)
+            except Exception as e:
+                print(f"⚠️ 切り替えた声を GPU に送れませんでした: {e}", flush=True)
+        voice = threading.Thread(target=send_voice, daemon=True)
+        voice.start()
+    state["sending"] = "顔と声" if voice else "顔"
     try:
         if url:
-            state["sending"] = "顔"
             with avatar_pack.busy(), avatar_pack._copy_lock:  # 見回りと同時に送らない
                 if not latest():
                     return
@@ -236,9 +247,11 @@ def _send(mid, gen):
         print(f"⚠️ 切り替えた顔を GPU に送れませんでした（見回りがもう一度送ります）: {e}", flush=True)
         if latest():
             state["face_pending"] = False
-    if url and latest() and not (CFG.get("voice_on_gpu") and CFG["voice_on_gpu"]()):  # GPU にもう同じ声があれば送らない
-        state["sending"] = "声"
-        CFG["upload_voice"](url)
+    finally:
+        if voice:
+            if latest():
+                state["sending"] = "声"
+            voice.join()
 
 
 def ensure_library():
