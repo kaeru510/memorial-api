@@ -154,7 +154,8 @@
     .menu a svg { width: 20px; height: 20px; fill: var(--text2); }
     .menu small { display: block; color: var(--text3); font-size: 12px; }
 
-    .toast { position: fixed; left: 50%; bottom: 120px; transform: translateX(-50%); background: #e3e3e3; color: #1f1f1f;
+    /* 知らせは上に出す（下に出すと ＋ の画面や入力欄の文字に重なった。2026-12-15） */
+    .toast { position: fixed; left: 50%; top: 76px; transform: translateX(-50%); background: #e3e3e3; color: #1f1f1f;
              border-radius: 8px; padding: 12px 16px; font-size: 14px; max-width: min(560px, 92vw); white-space: pre-line;
              z-index: 50; opacity: 0; pointer-events: none; transition: opacity .25s; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
     .toast.on { opacity: 1; }
@@ -1050,7 +1051,8 @@
   }
 
   // 1回分の話す処理。mode: chat = いつもの会話、greet = 開いたときのあいさつ、say = 決まった文（質問）をそのまま読む
-  // opts.quiet = 失敗しても窓を出さない、opts.keepSubtitle = 字幕を書きかえない（質問の文をそのまま出す）
+  // opts.quiet = 失敗しても窓を出さない、opts.keepSubtitle = 字幕を書きかえない、
+  // opts.fallbackText = 声が出せなかったときに字幕に出す文（質問は声に合わせて出すが、声がなくても読めるように）
   let turnBusy = false;
   function talkBusy() { return turnBusy || !streamDone || schedMode || !!currentTalk || segQueue.length > 0; }
   async function runTurn(body, opts = {}) {
@@ -1068,6 +1070,7 @@
     turnAbort = ctl;
     turnKey = Math.random().toString(36).slice(2) + Date.now().toString(36);
     const myKey = turnKey;
+    let failed = false;
     subStart(!opts.keepSubtitle);
     const progressInterval = turnProgress = setInterval(() => {
       const elapsed = (Date.now() - startTime) / 1000;
@@ -1145,11 +1148,13 @@
       }
     } catch (err) {
       if (gen !== turnGen) return;  // さえぎって受け取りを切った（エラーではない）
+      failed = true;
       console.error(err);
       if (opts.quiet) notice(`⚠️ 声で話せませんでした（${err.message}）`); else alert(`エラー: ${err.message}`);
     } finally {
       clearInterval(progressInterval);
       if (gen !== turnGen) return;  // さえぎられた返事: 片付けは cutTalk が済ませた（次の返事の状態を変えない）
+      if (opts.fallbackText && SUB.show && (failed || !SUB.text)) SUB.text = opts.fallbackText;  // 話し終えたら全部出る
       turnBusy = false;
       streamDone = true;
       // すでに全区間を再生し終えている（または1つも届かなかった）場合はここで待機に戻す
@@ -1325,8 +1330,8 @@
   function showQuestion() {
     const q = interview.qs[interview.i];
     document.getElementById("interviewInfo").innerText = `インタビュー中（答えた数 ${interview.n}）`;
-    subtitle.innerText = q.q;
-    if (q.why) subtitle.title = `ねらい: ${q.why}`;
+    subtitle.innerText = "";  // 質問の文字は、声に合わせて出す（声より先に出さない。2026-12-15）
+    subtitle.title = q.why ? `ねらい: ${q.why}` : "";
     speakQuestion(interview.i);
   }
   function answerQuestion(text) {
@@ -1450,7 +1455,7 @@
     speakChain = speakChain.then(waitIdle).then(() => {
       if (!interview.on || interview.i !== i) return;
       const q = interview.qs[i];
-      return runTurn({ message: q.q, mode: "say" }, { quiet: true, keepSubtitle: true }).then(() => setControlsDisabled(false));
+      return runTurn({ message: q.q, mode: "say" }, { quiet: true, fallbackText: q.q }).then(() => setControlsDisabled(false));
     });
   }
   // 開いたらアバターから話しかける。ブラウザは人が一度も触っていないと音を出せないので、
@@ -1526,6 +1531,7 @@
   function applyLearn(s) {
     const was = L.active;
     L = s || { active: false };
+    if (document.body.classList.contains("learning") !== !!L.active) { subtitle.innerText = ""; subtitle.title = ""; }  // ホームのあいさつなどを持ち越さない
     document.body.classList.toggle("learning", !!L.active);
     if (!L.active) {
       document.getElementById("learnPanel").innerHTML = "";
