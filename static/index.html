@@ -96,6 +96,18 @@
     .send-btn:disabled, .live-btn:disabled { opacity: .38; cursor: default; }
     /* 文字があるときは ライブ → 送信（Gemini と同じ） */
     .input-row.typing .send-btn { display: inline-flex; }
+    /* 写真・資料を入力欄に付ける（2026-12-15、Gemini と同じ: 付けてから話しかけて送る） */
+    .input-row { flex-wrap: wrap; }
+    .attach { display: none; flex-basis: 100%; padding: 6px 10px 0; gap: 8px; }
+    .input-row.has-attach .attach { display: flex; }
+    .attach-item { position: relative; width: 64px; height: 64px; border-radius: 12px; overflow: hidden; background: var(--surface2);
+                   display: flex; align-items: center; justify-content: center; font-size: 11px; color: var(--text2);
+                   text-align: center; padding: 4px; word-break: break-all; }
+    .attach-item img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .attach-x { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; border-radius: 50%; border: 0; padding: 0;
+                background: rgba(0,0,0,.65); color: #fff; font-size: 13px; line-height: 20px; cursor: pointer; }
+    .input-row.has-attach .send-btn { display: inline-flex; }
+    .input-row.has-attach .live-btn { display: none; }
     .input-row.typing .live-btn { display: none; }
     #micBtn.active { color: #f2b8b5; background: rgba(242,184,181,.12); }
     .footnote { text-align: center; font-size: 12px; color: var(--text3); padding-top: 8px; }
@@ -310,6 +322,7 @@
       <button class="voice-end" onclick="endVoice()">終わる</button>
     </div>
     <div class="input-row" id="inputRow">
+      <div class="attach" id="attachBox"></div>
       <div class="plus-wrap">
         <button id="plusBtn" class="icon-btn" title="カメラ・写真・ファイル" onclick="togglePlus()"><svg><use href="#i-plus"/></svg></button>
         <div class="plus-menu" id="plusMenu">
@@ -319,7 +332,6 @@
             <button class="tile" onclick="pickMaterial('image/*')"><svg><use href="#i-photo"/></svg>写真</button>
             <button class="tile" onclick="pickMaterial('.txt,.md,.pdf')"><svg><use href="#i-file"/></svg>ファイル</button>
           </div>
-          <div class="sheet-item" style="cursor:default"><svg><use href="#i-check"/></svg><span>見せたものは思い出として覚えます<small>姿・声・人柄は変わりません（変えるときは 学習 から）</small></span></div>
         </div>
         <input type="file" id="materialInput" style="display:none" onchange="sendMaterial(this)">
       </div>
@@ -1039,6 +1051,14 @@
   // ====================================================
   async function sendMessage() {
     const text = textInput.value.trim();
+    if (attach.file && !L.active && !interview.on) {  // 写真・資料を付けて送った（言葉はなくてもよい）
+      const f = attach.file;
+      clearAttach();
+      if (isListening && recognition) recognition.stop();
+      textInput.value = "";
+      updateTyping();
+      return sendMemory(f, text);
+    }
     if (!text) return;
     if (interview.on) { answerQuestion(text); return; }  // インタビュー中は、答えとして人柄に足す
 
@@ -1152,7 +1172,7 @@
       if (gen !== turnGen) return;  // さえぎって受け取りを切った（エラーではない）
       failed = true;
       console.error(err);
-      if (opts.quiet) notice(`⚠️ 声で話せませんでした（${err.message}）`); else alert(`エラー: ${err.message}`);
+      notice(`⚠️ うまくつながりませんでした（${err.message}）`, 6000);  // 会話を止める窓（alert）は出さない
     } finally {
       clearInterval(progressInterval);
       if (gen !== turnGen) return;  // さえぎられた返事: 片付けは cutTalk が済ませた（次の返事の状態を変えない）
@@ -1277,7 +1297,7 @@
   async function sendMaterial(input) {
     const f = input.files[0];
     if (!f) return;
-    if (!L.active) return sendMemory(f);  // ホーム: 思い出として覚えるだけ（姿・声・人柄は変えない）
+    if (!L.active) { setAttach(f); return; }  // ホーム: 入力欄に付けて、話しかけて送る（思い出として覚えるだけ。姿・声・人柄は変えない）
     const note = prompt(f.type.startsWith("image/") ? "この写真の説明（いつ・どこで・誰と、など。なくても可）" : "この資料の説明（なくても可）", "");
     if (note === null) return;
     const fd = new FormData(), w = who();
@@ -1687,11 +1707,8 @@
   // ホームで写真・資料を見せる（2026-12-15 山田さん: 会話の途中に知らせの文（ナレーター）は出さない。
   // アバターが 見てみるね と言ってから、写真のことを自分の言葉で話す。思い出への記録は裏で黙ってする）
   const LOOK_WORDS = { image: ["見てみるね", "どれどれ、見せて", "お、見てみるね"], doc: ["読んでみるね", "どれどれ、読んでみるね"] };
-  async function sendMemory(f) {
+  async function sendMemory(f, note = "") {
     const isImg = f.type.startsWith("image/");
-    const note = prompt(isImg ? "この写真の説明（いつ・どこで・誰と、など。なくても可）" : "このファイルの説明（なくても可）", "");
-    if (note === null) return;
-    closeMenus();
     const fd = new FormData();
     fd.append("file", f); fd.append("note", note);
     fd.append("speaker_id", document.getElementById("speakerSelect").value || "guest");
@@ -1718,6 +1735,32 @@
     const msg = `（${isImg ? "写真" : "資料"}を見せてくれた。${isImg ? "写っているもの" : "書いてあること"}: ${seen}）` + (note.trim() ? note.trim() : "");
     await waitIdle();
     await runTurn({ message: msg, mode: "chat" });
+  }
+  // 入力欄に付けた写真・資料（送るまで。× で外す）
+  const attach = { file: null, url: "" };
+  function setAttach(f) {
+    clearAttach();
+    attach.file = f;
+    const item = document.createElement("div");
+    item.className = "attach-item";
+    if (f.type.startsWith("image/")) {
+      attach.url = URL.createObjectURL(f);
+      const img = document.createElement("img");
+      img.src = attach.url; img.alt = "";
+      item.appendChild(img);
+    } else item.textContent = f.name;
+    const x = document.createElement("button");
+    x.className = "attach-x"; x.title = "外す"; x.textContent = "×"; x.onclick = clearAttach;
+    item.appendChild(x);
+    document.getElementById("attachBox").appendChild(item);
+    inputRow.classList.add("has-attach");
+    textInput.focus();
+  }
+  function clearAttach() {
+    if (attach.url) URL.revokeObjectURL(attach.url);
+    attach.file = null; attach.url = "";
+    document.getElementById("attachBox").innerHTML = "";
+    inputRow.classList.remove("has-attach");
   }
   refreshLearn();
 
