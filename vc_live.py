@@ -45,6 +45,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 state = {"ready": False, "detail": "未起動", "env_ready": False, "model": None, "model_id": None}
 _lock = threading.Lock()
 _proc = None
+_svc = {"up": False}  # 変換サービスが起動し終わっている（差し替えに使える）
 _paused = {"on": False}  # アバター作りの間は、モデルが届いても変換サービスを動かさない
 
 
@@ -93,6 +94,7 @@ def _start_service():
             _proc.terminate()
             _proc.wait(timeout=10)
         state["ready"] = False
+        _svc["up"] = False
         try:
             state["model_id"] = json.load(open(SETTINGS, encoding="utf-8")).get("id") if os.path.exists(SETTINGS) else None
         except Exception:
@@ -108,6 +110,7 @@ def _start_service():
                 r = requests.get(f"{URL}/status", timeout=2)
                 if r.ok:
                     state.update(ready=True, model=r.json())
+                    _svc["up"] = True
                     _step("準備完了")
                     return
             except Exception:
@@ -116,11 +119,18 @@ def _start_service():
         _step(f"変換サービスが起動しませんでした（ログ: {LOG}）")
 
 
+def _switching(vid):
+    """入れ替えを受け付けたらすぐ準備中にする（前の声のまま 準備完了 と答えている一瞬に、
+    手元の見回りが 声が違う と見てもう一度入れ替えに来ていた。2026-12-15）"""
+    state.update(ready=False, model_id=vid)
+    _step("声を差し替え中...")
+
+
 def _swap_or_start():
     """声を入れ替えたあと: 動いている変換サービスに中身だけ差し替えてもらう（数秒〜十数秒）。
     形の違うモデル・失敗・止まっているときは、今まで通り立ち上げ直す（約1分）。2026-12-15"""
     with _lock:
-        alive = _proc is not None and _proc.poll() is None and state.get("ready") and not _paused["on"]
+        alive = _proc is not None and _proc.poll() is None and _svc["up"] and not _paused["on"]
         if alive:
             state["ready"] = False
             _step("声を差し替え中...")
@@ -132,6 +142,7 @@ def _swap_or_start():
                     state.update(ready=True, model=m, model_id=m.get("id"))
                     _step(f"準備完了（差し替え {time.time() - t:.1f}秒）")
                     return
+                _svc["up"] = r.status_code == 409 and _svc["up"]  # 409 は形が違うだけ。失敗（500）は中身が混ざっているかも
                 _step(f"差し替えできないので立ち上げ直します: {r.text[:80]}")
             except Exception as e:
                 _step(f"差し替えに失敗したので立ち上げ直します: {e}")
@@ -149,16 +160,27 @@ def stored_ids():
     return sorted(n for n in os.listdir(STORE) if os.path.exists(os.path.join(STORE, n, "model.pth")))
 
 
+_put_lock = threading.Lock()
+
+
 def _put_active(src_dir):
-    """置き場の声を、今使う声の場所に写す（同じ Colab の中なので数秒）"""
-    os.makedirs(VC_DIR, exist_ok=True)
-    for name, dest in FILES:
-        src = os.path.join(src_dir, name)
-        if os.path.exists(src):
-            shutil.copy(src, dest + ".tmp")
-            os.replace(dest + ".tmp", dest)
-        elif os.path.exists(dest):
-            os.remove(dest)
+    """置き場の声を、今使う声の場所に置く。同じディスクなので写さずに同じファイルを指す（338MB を写すと数秒。2026-12-15）。
+    置き場のファイルは書き換えず、いつも新しいファイルで置き換えるので、指したままで大丈夫"""
+    with _put_lock:  # 2つの入れ替えが同時に走ると .tmp を取り合って失敗した（2026-12-15）
+        os.makedirs(VC_DIR, exist_ok=True)
+        for name, dest in FILES:
+            src = os.path.join(src_dir, name)
+            tmp = dest + ".tmp"
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            if os.path.exists(src):
+                try:
+                    os.link(src, tmp)
+                except OSError:
+                    shutil.copy(src, tmp)
+                os.replace(tmp, dest)
+            elif os.path.exists(dest):
+                os.remove(dest)
 
 
 def setup_worker():
@@ -167,6 +189,8 @@ def setup_worker():
         if not os.path.exists(MODEL) and os.path.exists(f"{DRIVE_VC}/model.pth"):  # Drive に前回のものがあれば戻す（3つ一組で）
             for name, dest in FILES:
                 if os.path.exists(f"{DRIVE_VC}/{name}"):
+                    if os.path.exists(dest):
+                        os.remove(dest)  # 置き場と同じファイルを指していることがある
                     shutil.copy(f"{DRIVE_VC}/{name}", dest)
         _setup_env()
         _start_service()
@@ -186,6 +210,7 @@ def pause():
             _proc.terminate()
             _proc.wait(timeout=10)
         state["ready"] = False
+        _svc["up"] = False
         _step("アバター作りの間は止めています（今までの声で話します）")
     return True
 
@@ -245,6 +270,9 @@ def _train_worker(zip_path, steps, run_id):
         if r.returncode != 0 or not cfm:
             raise RuntimeError(f"学習が止まりました（ログ: {TRAIN_LOG}）")
         os.makedirs(VC_DIR, exist_ok=True)
+        for f in (MODEL, REF, SETTINGS):  # 置き場と同じファイルを指しているので、上書きせずに一度外す（置き場の声を書き換えない）
+            if os.path.exists(f):
+                os.remove(f)
         shutil.copy(cfm[-1], MODEL)
         shutil.copy(ref, REF)
         json.dump({"id": run_id, "mode": "v2", "steps": 4, "cfg": 0.0, "prompt_sec": 15, "ctx_sec": 2.0, "first_seg": [1.8, 2.2],
@@ -340,6 +368,7 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
             raise HTTPException(status_code=404, detail="その声は置き場にありません")
         if state.get("model_id") == id and state.get("ready"):
             return {"ok": True, "same": True}
+        _switching(id)
         _put_active(d)
         threading.Thread(target=_swap_or_start, daemon=True).start()
         print(f"🎙️ [声変換] 置き場の声に入れ替えました: {id}", flush=True)
@@ -375,6 +404,7 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
                 raise HTTPException(status_code=400, detail="名札（settings.json の id）のない声は置き場に残せません")
             print(f"🎙️ [声変換] 声を置き場に残しました: {vid}", flush=True)
             return {"ok": True, "stored": vid}
+        _switching(vid)
         _put_active(src)
         if src == tmp:
             shutil.rmtree(tmp, ignore_errors=True)

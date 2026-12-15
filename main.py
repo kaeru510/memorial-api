@@ -774,7 +774,8 @@ def poll_colab_tts():
                 last_vc = vc.get("detail")
             waiting = not colab_vc_ready and "モデル待ち" in (vc.get("detail") or "")
             # Colab が Drive から前の版のモデルを戻して使っているときも、手元のモデルと違えば送り直す
-            other = colab_vc_ready and vc.get("model_id") != local_vc_id()
+            # モデルを切り替えて送っている途中は、切り替えの方が声を入れ替えるので見回りからは送らない（2026-12-15、二重に入れ替えて失敗した）
+            other = colab_vc_ready and vc.get("model_id") != local_vc_id() and not models.state.get("sending")
             if url and (waiting or other) and uploaded_to != url:
                 threading.Thread(target=upload_vc_model, args=(url,), daemon=True).start()
                 uploaded_to = url
@@ -805,6 +806,9 @@ def upload_vc_model(url):
             if r.ok:
                 print(f"🎙️ GPU の置き場の声に入れ替えてもらいました（送り直さない）: {vid}")
                 return True
+            if r.status_code != 404:  # 404 = 置き場にない（送る）。それ以外は送っても同じなので送らない
+                print(f"⚠️ GPU の置き場の声に入れ替えられませんでした: {r.status_code} {r.text[:100]}")
+                return False
         except Exception as e:
             print(f"ℹ️ GPU の置き場を使えませんでした（送ります）: {e}")
     try:
