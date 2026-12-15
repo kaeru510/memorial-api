@@ -158,6 +158,66 @@
              border-radius: 8px; padding: 12px 16px; font-size: 14px; max-width: min(560px, 92vw); white-space: pre-line;
              z-index: 50; opacity: 0; pointer-events: none; transition: opacity .25s; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
     .toast.on { opacity: 1; }
+    /* 学習画面（2026-12-15）: 上に 姿・声・人柄 のバーと 戻る・保存、下に 選ぶものと入れ方 */
+    .learn-bar { display: none; flex: none; padding: 6px 8px 10px; border-bottom: 1px solid var(--surface2); }
+    body.learning .learn-bar { display: block; }
+    body.learning .top-bar { display: none; }
+    .learn-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .learn-head .ttl { font-size: 18px; }
+    .learn-back { height: 44px; padding: 0 14px 0 4px; border: 0; background: transparent; color: var(--text2); font-size: 15px;
+                  display: inline-flex; align-items: center; gap: 2px; cursor: pointer; border-radius: 22px; font-family: inherit; }
+    .learn-back:hover { background: rgba(227,227,227,.08); }
+    .learn-back svg { width: 24px; height: 24px; fill: currentColor; }
+    .learn-save { height: 40px; padding: 0 22px; border-radius: 20px; border: 0; background: var(--accent); color: #062e6f; font-size: 15px;
+                  font-weight: 600; cursor: pointer; font-family: inherit; }
+    .learn-save:disabled { background: var(--surface2); color: var(--text3); cursor: default; }
+    .lbars { display: grid; gap: 8px; padding: 6px 12px 0; cursor: pointer; }
+    .lbar { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--text2); }
+    .lbar > span:first-child { width: 32px; }
+    .lbar .track { flex: 1; height: 8px; border-radius: 4px; background: var(--surface3); position: relative; }
+    .lbar .fill { height: 100%; border-radius: 4px; background: var(--accent); width: 0; transition: width .6s; }
+    .lbar.ok .fill { background: #6dd58c; }
+    .lbar .line { position: absolute; top: -4px; width: 2px; height: 16px; background: var(--text); }
+    .lbar .pct { width: 40px; text-align: right; color: var(--text3); font-size: 12px; }
+    .lcap { font-size: 12px; color: var(--text3); padding: 8px 12px 0; }
+    .learn-panel { display: none; flex-direction: column; gap: 10px; max-width: 600px; margin: 0 auto; }
+    body.learning .learn-panel { display: flex; }
+    body.learning .input-row { display: none; }
+    body.learning .bottom.live .learn-panel { display: none; }
+    body.learning .avatar-viewport { width: min(100%, 34vh); }
+    .learn-panel h2 { font-size: 18px; font-weight: 500; text-align: center; margin: 2px 0; }
+    .lcard { background: var(--surface); border: 0; border-radius: 16px; padding: 14px 18px; color: var(--text); text-align: left; cursor: pointer;
+             display: flex; flex-direction: column; gap: 4px; font-size: 16px; font-family: inherit; }
+    .lcard:hover { background: var(--surface2); }
+    .lcard small { color: var(--text3); font-size: 13px; line-height: 1.5; }
+    .lcard.primary { background: var(--accent); color: #062e6f; }
+    .lcard.primary small { color: #1b3f80; }
+    .lrow { display: flex; gap: 10px; }
+    .lrow .lcard { flex: 1; align-items: center; }
+    .ltools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .ltools .lcard { padding: 12px 14px; font-size: 14px; }
+    .lfoot { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text3); }
+    .lfoot select { background: var(--surface2); color: var(--text); border: 0; border-radius: 8px; padding: 6px 8px; font-size: 12px; font-family: inherit; }
+    .lmore { background: transparent; border: 0; color: var(--text3); font-size: 13px; cursor: pointer; padding: 8px; font-family: inherit; }
+    .cam-pip { position: absolute; right: 10px; bottom: 10px; width: 30%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 12px; z-index: 11;
+               transform: scaleX(-1); display: none; border: 2px solid rgba(255,255,255,.6); }
+    .cam-pip.on { display: block; }
+    /* 声で話す（2026-12-15）: マイクを入れたまま話す。下は マイク・音の波・終わる だけ */
+    .voice-bar { display: none; align-items: center; gap: 10px; background: var(--surface); border-radius: 32px; padding: 6px; }
+    body.voice .voice-bar { display: flex; }
+    body.voice .input-row, body.voice #learnBtn { display: none; }
+    body.voice .title .name::after { content: "と話しています"; }
+    .voice-bar .wave { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; gap: 4px; height: 48px; }
+    .voice-bar .wave i { width: 4px; height: 8px; border-radius: 2px; background: var(--accent); animation: wv 1.1s infinite ease-in-out; }
+    .voice-bar .wave i:nth-child(2) { animation-delay: .15s; } .voice-bar .wave i:nth-child(3) { animation-delay: .3s; }
+    .voice-bar .wave i:nth-child(4) { animation-delay: .45s; } .voice-bar .wave i:nth-child(5) { animation-delay: .6s; }
+    @keyframes wv { 0%, 100% { height: 8px; } 50% { height: 28px; } }
+    .voice-bar.quiet .wave i { animation: none; height: 6px; opacity: .4; }
+    #voiceText { color: var(--text2); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 8px; }
+    #voiceText:empty { display: none; }
+    .voice-bar.quiet #voiceMute { color: var(--danger); }
+    .voice-end { height: 48px; padding: 0 24px; border-radius: 24px; border: 0; background: var(--danger-bg); color: var(--danger); font-size: 15px;
+                 cursor: pointer; font-family: inherit; flex: none; }
     .cam-modal { position: fixed; inset: 0; background: #000; display: none; align-items: center; justify-content: center; z-index: 60; flex-direction: column; gap: 20px; }
     .cam-modal.on { display: flex; }
     .cam-modal video { max-width: 100vw; max-height: 75vh; border-radius: 16px; transform: scaleX(-1); }
@@ -185,6 +245,8 @@
   <symbol id="i-movie" viewBox="0 0 24 24"><path d="M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V4h-4z"/></symbol>
   <symbol id="i-person" viewBox="0 0 24 24"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></symbol>
   <symbol id="i-gear" viewBox="0 0 24 24"><path d="M19.14 12.94a7.07 7.07 0 0 0 0-1.88l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.49.42l-.36 2.54c-.59.24-1.13.56-1.62.94l-2.39-.96a.5.5 0 0 0-.61.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58a7.07 7.07 0 0 0 0 1.88l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.12.22.39.3.61.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.25.42.49.42h3.84c.25 0 .45-.18.49-.42l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.49 0 .61-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.6a3.6 3.6 0 1 1 0-7.2 3.6 3.6 0 0 1 0 7.2z"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 2l2.4 6.6L21 11l-6.6 2.4L12 20l-2.4-6.6L3 11l6.6-2.4z"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15.41 7.41 14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></symbol>
   <symbol id="i-voice" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></symbol>
 </svg>
 
@@ -193,18 +255,22 @@
     <button class="icon-btn opener" title="メニュー" onclick="toggleDrop('moreMenu')"><svg><use href="#i-menu"/></svg></button>
     <div class="title">
       <div class="name" id="avatarName">アバター</div>
-      <div class="progress-row" id="progressRow" title="どこまで本人に近づいたか（押すと詳しく）" onclick="openProgress()">
-        <span class="prog" id="pLook" title=""><span>見た目</span><span class="pbar"><div></div></span></span>
-        <span class="prog" id="pVoice" title=""><span>声</span><span class="pbar"><div></div></span></span>
-        <span class="prog" id="pPersona" title=""><span>人柄</span><span class="pbar"><div></div></span></span>
-      </div>
     </div>
-    <button class="icon-btn" id="undoBtn" onclick="undoLast()" title="1つ前に戻す（顔・声・人柄の一番新しい変更）"><svg><use href="#i-undo"/></svg></button>
-    <button class="pill-btn opener" onclick="toggleDrop('saveMenu')"><svg><use href="#i-save"/></svg>保存</button>
-    <div class="menu" id="saveMenu">
-      <div class="note"><svg><use href="#i-check"/></svg>顔・声・人柄・会話の記憶は、このアプリに自動で保存されています</div>
-      <a href="/static/avatar.html"><svg><use href="#i-box"/></svg><span>ファイルに書き出す・読み込む<small>別の PC で同じアバターを使うとき</small></span></a>
+    <button class="pill-btn" id="learnBtn" onclick="enterLearn()" title="姿・声・人柄を育てる（学習の画面へ）"><svg><use href="#i-spark"/></svg>学習</button>
+  </div>
+
+  <div class="learn-bar" id="learnBar">
+    <div class="learn-head">
+      <button class="learn-back" onclick="learnBack()" title="今回の学習をやめて、始める前に戻す"><svg><use href="#i-back"/></svg>戻る</button>
+      <span class="ttl">学習</span>
+      <button class="learn-save" id="learnSave" onclick="learnSave()" disabled>保存</button>
     </div>
+    <div class="lbars" onclick="openProgress()" title="押すと詳しく">
+      <div class="lbar" id="lbLook"><span>姿</span><div class="track"><div class="fill"></div><div class="line"></div></div><span class="pct"></span></div>
+      <div class="lbar" id="lbVoice"><span>声</span><div class="track"><div class="fill"></div><div class="line"></div></div><span class="pct"></span></div>
+      <div class="lbar" id="lbPersona"><span>人柄</span><div class="track"><div class="fill"></div><div class="line"></div></div><span class="pct"></span></div>
+    </div>
+    <div class="lcap" id="learnCap">3本とも線を越えたら保存できます</div>
   </div>
 
   <div class="stage">
@@ -218,6 +284,7 @@
       <canvas id="idleCanvas" class="avatar-video" width="300" height="400"></canvas>
       <video id="talkVideo" class="avatar-video talk-video" playsinline></video>
       <video id="talkVideo2" class="avatar-video talk-video" playsinline></video>
+      <video id="camPip" class="cam-pip" autoplay playsinline muted></video>
     </div>
     <div id="subtitle" class="chat-bubble"></div>
   </div>
@@ -233,6 +300,12 @@
         <button class="round end" title="終える" onclick="endInterview()"><svg><use href="#i-close"/></svg></button>
       </div>
     </div>
+    <div class="learn-panel" id="learnPanel"></div>
+    <div class="voice-bar" id="voiceBar">
+      <button class="icon-btn" id="voiceMute" title="マイクを切る・入れる" onclick="toggleVoiceMute()"><svg><use href="#i-mic"/></svg></button>
+      <div class="wave"><i></i><i></i><i></i><i></i><i></i><span id="voiceText"></span></div>
+      <button class="voice-end" onclick="endVoice()">終わる</button>
+    </div>
     <div class="input-row" id="inputRow">
       <div class="plus-wrap">
         <button id="plusBtn" class="icon-btn" title="カメラ・写真・ファイル" onclick="togglePlus()"><svg><use href="#i-plus"/></svg></button>
@@ -243,13 +316,13 @@
             <button class="tile" onclick="pickMaterial('image/*')"><svg><use href="#i-photo"/></svg>写真</button>
             <button class="tile" onclick="pickMaterial('.txt,.md,.pdf')"><svg><use href="#i-file"/></svg>ファイル</button>
           </div>
-          <button class="sheet-item" onclick="adjustPersona()"><svg><use href="#i-edit"/></svg><span>話し方・性格を直す<small>例: もっとくだけた話し方に</small></span></button>
+          <div class="sheet-item" style="cursor:default"><svg><use href="#i-check"/></svg><span>見せたものは思い出として覚えます<small>姿・声・人柄は変わりません（変えるときは 学習 から）</small></span></div>
         </div>
         <input type="file" id="materialInput" style="display:none" onchange="sendMaterial(this)">
       </div>
       <textarea id="textInput" rows="1" placeholder="話しかける"></textarea>
       <button id="micBtn" class="icon-btn" title="マイクで話す" onclick="toggleRecognition()"><svg><use href="#i-mic"/></svg></button>
-      <button id="interviewBtn" class="live-btn" title="インタビュー: AI が質問して、答えから人柄を育てる" onclick="toggleInterview()"><svg><use href="#i-live"/></svg></button>
+      <button id="voiceBtn" class="live-btn" title="声で話す（マイクを入れたまま話す）" onclick="startVoice()"><svg><use href="#i-live"/></svg></button>
       <button id="sendBtn" class="send-btn" title="送信" onclick="sendMessage()"><svg><use href="#i-send"/></svg></button>
     </div>
   </div>
@@ -265,11 +338,9 @@
   <div class="sec">話している人</div>
   <div class="item"><svg><use href="#i-person"/></svg><select id="speakerSelect" onchange="saveSpeaker(this.value)"></select></div>
   <div class="sec">準備・設定</div>
-  <a href="/static/prep.html"><svg><use href="#i-movie"/></svg>声と顔の準備（動画か音声1本から）</a>
+  <a href="#" onclick="closeMenus(); enterLearn(); return false;"><svg><use href="#i-spark"/></svg>学習（姿・声・人柄を育てる）</a>
   <a href="/static/persona.html"><svg><use href="#i-gear"/></svg>人格・家族の設定</a>
-  <label for="avatarInput"><svg><use href="#i-photo"/></svg>写真1枚から顔を作り直す</label>
-  <a href="#" onclick="closeMenus(); startMannequin(); return false;"><svg><use href="#i-person"/></svg>マネキンから始める</a>
-  <div class="item"><svg><use href="#i-voice"/></svg><select id="voiceSelect" title="声の切り替え" onchange="selectVoice(this.value)"></select></div>
+  <a href="/static/avatar.html"><svg><use href="#i-box"/></svg>ファイルに書き出す・読み込む</a>
   <div class="sec">GPU（口パク・学習した声）</div>
   <div class="item" style="cursor:default"><svg><use href="#i-gear"/></svg><span id="gpuText" style="flex:1;font-size:13px;color:var(--text2)">確かめています...</span>
     <button class="pill-btn" id="gpuBtn" style="height:32px;padding:0 12px;font-size:13px;margin:0" onclick="toggleGpu()">起動</button></div>
@@ -351,7 +422,7 @@
   }
 
   // マネキンから始める: 前もって作ったマネキンの顔に替える（今の顔は控えに残る）
-  // 描き終わっている顔（マネキン・↶ で戻した顔）に切り替えたあと、その待機動画を出す
+  // 描き終わっている顔（マネキン・戻る で戻した顔）に切り替えたあと、その待機動画を出す
   async function showReadyFace(idleUrl) {
     SI.active = false; SI.id = SI.id + 0.5; SI.preview = null;
     idleVideo.src = idleUrl; idleVideo.load(); await idleVideo.play().catch(() => {});
@@ -594,6 +665,7 @@
         }
       }
       textInput.value = finalTranscript || interim;
+      if (VM.on) document.getElementById("voiceText").innerText = textInput.value;
       if (interview.on) document.getElementById("liveAnswer").value = textInput.value;
       updateTyping();
     };
@@ -604,8 +676,9 @@
       stopRecognition();
       const recognizedText = textInput.value.trim();
       if (recognizedText) {
-        sendMessage();
-      }
+        const sent = sendMessage();
+        if (VM.on) sent.finally(voiceListen);  // 声で話す: 返事を話し終えたら、また聞く
+      } else if (VM.on) setTimeout(voiceListen, 300);
     };
   } else {
     micBtn.disabled = true;
@@ -847,7 +920,7 @@
     textInput.value = "";
     updateTyping();
     await waitIdle();  // あいさつや質問を話している途中なら、話し終わってから送る
-    if (ADJUST_HINT.test(text)) chatAdjust(text);  // 直しらしい言葉なら、返事と並行して人柄に入れる
+    // 2026-12-15: ホームでは姿・声・人柄を変えない（直しは 学習 の画面で）。会話は話している人の記憶になる
     await runTurn({ message: text, mode: "chat" });
   }
 
@@ -1007,15 +1080,8 @@
     clearTimeout(progTimer);
     try {
       const p = lastProgress = await (await fetch("/api/progress")).json();
-      for (const [id, k] of [["pLook", "look"], ["pVoice", "voice"], ["pPersona", "persona"]]) {
-        const el = document.getElementById(id);
-        el.querySelector(".pbar div").style.width = p[k] + "%";
-        el.title = p.detail[k];
-      }
-      const ub = document.getElementById("undoBtn");
-      ub.disabled = !p.undo; ub.style.opacity = p.undo ? 1 : .4;
-      ub.title = p.undo ? `${p.undo.name}を1つ前に戻す（${p.undo.label}）` : "戻せる前のものはありません";
       renderProgress();
+      if (L.active) refreshLearn();
     } catch (e) {}
     // GPU が動きと表情を描いている間は、こまめに見る
     progTimer = setTimeout(loadProgress, lastProgress && lastProgress.drawing ? 8000 : 30000);
@@ -1048,6 +1114,7 @@
   loadProgress();
 
   function who() {
+    if (L.active && L.who === "self") return { respondent: "本人", relation: "本人" };  // 学習画面の 自分を残す
     const sel = document.getElementById("speakerSelect");
     if (!sel || sel.value === "guest") return { respondent: "", relation: "" };
     const t = sel.options[sel.selectedIndex].text, m = t.match(/^(.*?)(?:（(.*)）)?$/);
@@ -1067,6 +1134,7 @@
   async function sendMaterial(input) {
     const f = input.files[0];
     if (!f) return;
+    if (!L.active) return sendMemory(f);  // ホーム: 思い出として覚えるだけ（姿・声・人柄は変えない）
     const note = prompt(f.type.startsWith("image/") ? "この写真の説明（いつ・どこで・誰と、など。なくても可）" : "この資料の説明（なくても可）", "");
     if (note === null) return;
     const fd = new FormData(), w = who();
@@ -1089,45 +1157,16 @@
       const r = await fetch("/api/persona/adjust", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text, ...who() }) });
       if (!r.ok) throw new Error((await r.json()).detail || "直せませんでした");
-      notice(`✏️ 「${text}」を人柄に入れました。話しかけて確かめてください（違ったら ↶ で戻せます）`, 6000);
+      notice(`✏️ 「${text}」を人柄に入れました（違ったら、もう一度直すか 戻る で学習の前に戻せます）`, 6000);
     } catch (e) { notice("⚠️ " + e.message); }
     loadProgress();
   }
-  // ↶ 顔・声・人柄のうち、一番新しい変更を1つ戻す（2026-12-14）
-  async function undoLast() {
-    await loadProgress();
-    const u = lastProgress && lastProgress.undo;
-    if (!u) { notice("戻せる前のものはありません"); return; }
-    if (!confirm(`${u.name}を1つ前に戻しますか？\n（${u.label}に戻ります）`)) return;
-    const prevView = document.querySelector(".avatar-viewport").classList.contains("stream-on");
-    try {
-      if (u.kind === "face") { await waitIdle(); setControlsDisabled(true); }
-      notice(`↶ ${u.name}を戻しています...`, 0);
-      const r = await fetch("/api/undo", { method: "POST" });
-      const d = await r.json();
-      if (!r.ok) throw new Error(d.detail || "戻せませんでした");
-      if (d.idle_video_url) await showReadyFace(d.idle_video_url);
-      else if (d.stream_id) {
-        const blob = await (await fetch("/api/stream/face?t=" + Date.now())).blob();
-        siPreview(blob);
-        await siStart(d.stream_id, blob);
-      }
-      notice("↶ " + d.message, 6000);
-    } catch (e) {
-      if (!prevView && !SI.active) document.querySelector(".avatar-viewport").classList.remove("stream-on");
-      notice("⚠️ " + e.message, 8000);
-    } finally {
-      setControlsDisabled(false);
-      loadProgress();
-    }
-  }
-
   // インタビュー: AI が今の人柄から足りないことを質問し、答えをそのまま人柄に足す（話しかける欄で答える）
   const interview = { on: false, qs: [], i: 0, saving: Promise.resolve(), n: 0 };
   async function toggleInterview() { interview.on ? endInterview() : startInterview(); }
   async function startInterview() {
     interview.on = true; interview.n = 0;
-    document.getElementById("interviewBtn").classList.add("active");
+    if (L.active && L.who === "self") startCamPip();  // 自分を残す: カメラに映りながら答える
     document.getElementById("interviewBar").classList.add("on");
     document.getElementById("bottom").classList.add("live");
     textInput.placeholder = "答えを入力、またはマイクで話してください";
@@ -1137,7 +1176,7 @@
   async function nextQuestions() {
     notice("🗣 質問を考えています...", 0);
     try {
-      const r = await fetch("/api/persona/followups", { method: "POST" });
+      const r = await fetch("/api/persona/followups" + (L.active && L.who === "self" ? "?self_mode=1" : ""), { method: "POST" });
       interview.qs = (await r.json()).questions || []; interview.i = 0;
     } catch (e) { interview.qs = []; }
     if (!interview.qs.length) { notice("⚠️ 質問を作れませんでした"); endInterview(); return; }
@@ -1168,7 +1207,7 @@
   }
   async function endInterview() {
     interview.on = false;
-    document.getElementById("interviewBtn").classList.remove("active");
+    stopCamPip();
     document.getElementById("interviewBar").classList.remove("on");
     document.getElementById("bottom").classList.remove("live");
     if (isListening && recognition) recognition.stop();
@@ -1197,7 +1236,7 @@
   }
   scrim.addEventListener("click", closeMenus);
   document.addEventListener("click", e => {
-    if (!e.target.closest(".menu") && !e.target.closest(".opener")) document.getElementById("saveMenu").classList.remove("open");
+    if (!e.target.closest(".menu") && !e.target.closest(".opener")) document.querySelectorAll(".menu").forEach(m => m.classList.remove("open"));
   });
   // 状態（考え中・お話し中）は、待機中のときは出さない
   new MutationObserver(() => document.getElementById("statusBadge").classList.toggle("idle", statusText.innerText === "待機中"))
@@ -1232,7 +1271,9 @@
 
   // ＋ → カメラ: その場で撮って、写真と同じように入れる
   let camStream = null;
-  async function openCamera() {
+  let camPurpose = "memory";  // memory = ホームで見せる（思い出）、face = 学習画面で自分の顔にする
+  async function openCamera(purpose = "memory") {
+    camPurpose = purpose;
     closeMenus();
     try {
       camStream = await navigator.mediaDevices.getUserMedia({ video: true });
@@ -1252,7 +1293,8 @@
     closeCamera();
     c.toBlob(b => {
       if (!b) { notice("⚠️ 撮れませんでした"); return; }
-      sendMaterial({ files: [new File([b], `camera_${Date.now()}.jpg`, { type: "image/jpeg" })] });
+      const file = new File([b], `camera_${Date.now()}.jpg`, { type: "image/jpeg" });
+      if (camPurpose === "face") uploadAvatar({ files: [file] }); else sendMaterial({ files: [file] });
     }, "image/jpeg", 0.92);
   }
 
@@ -1327,12 +1369,226 @@
       const r = await fetch("/api/persona/chat_adjust", { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text, ...who() }) });
       const d = await r.json();
-      if (d.kind === "persona") notice(`✏️ 話し方・性格を直しました: ${d.instruction}\n次の返事から変わります（違ったら ↶ で戻せます）`, 7000);
+      if (d.kind === "persona") notice(`✏️ 話し方・性格を直しました: ${d.instruction}\n次の返事から変わります`, 7000);
       else if (d.kind === "voice") notice("🎙️ 声を言葉で直す仕組みはまだありません（準備のページで学習し直すと変わります）", 7000);
       else if (d.kind === "look") notice("👤 見た目を言葉で直す仕組みはまだありません（準備のページで顔を作り直せます）", 7000);
       loadProgress();
     } catch (e) {}
   }
+
+  // ====================================================
+  // 学習画面（2026-12-15 山田さんの新しい画面）
+  // ホームは話すだけ。姿・声・人柄を変えるのはこの画面の中だけ。入ったときの姿・声・人柄はサーバーが控えておき、
+  // 戻る = 全部取り消して入る前に戻す、保存 = 3本とも線を越えたら、そのまま使う
+  // ====================================================
+  var L = { active: false };  // var: 先に動く loadProgress から見ても例外にならないように
+  const esc = t => String(t).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const LNAME = { look: "姿", voice: "声", persona: "人柄" };
+  function applyLearn(s) {
+    const was = L.active;
+    L = s || { active: false };
+    document.body.classList.toggle("learning", !!L.active);
+    if (!L.active) {
+      document.getElementById("learnPanel").innerHTML = "";
+      if (was && interview.on) endInterview();
+      return;
+    }
+    for (const [id, k] of [["lbLook", "look"], ["lbVoice", "voice"], ["lbPersona", "persona"]]) {
+      const el = document.getElementById(id), v = L[k] || 0, line = (L.lines || {})[k] ?? 30;
+      el.querySelector(".fill").style.width = v + "%";
+      el.querySelector(".line").style.left = `calc(${line}% - 1px)`;
+      el.querySelector(".pct").innerText = v + "%";
+      el.classList.toggle("ok", !!(L.ok || {})[k]);
+      el.title = ((L.detail || {})[k] || "") + `（線: ${line}%）`;
+    }
+    document.getElementById("learnSave").disabled = !L.can_save;
+    const miss = Object.keys(LNAME).filter(k => !(L.ok || {})[k]).map(k => LNAME[k]);
+    document.getElementById("learnCap").innerText = L.can_save ? "3本とも線を越えました。保存すると、ホームの話し相手が新しくなります"
+      : `3本とも線を越えたら保存できます（まだ: ${miss.join("・")}）`;
+    if (!was || L.step !== renderedStep) renderLearnPanel();
+  }
+  async function refreshLearn() {
+    try { applyLearn(await (await fetch("/api/learn/state")).json()); } catch (e) {}
+  }
+  let renderedStep = "";
+  function renderLearnPanel() {
+    const P = document.getElementById("learnPanel"), nm = esc(document.getElementById("avatarName").innerText || "アバター");
+    renderedStep = L.step;
+    const redo = `<button class="lmore" onclick="learnStep({ step: 'who' })">選び直す</button>`;
+    if (L.step === "choose") {
+      P.innerHTML = `<h2>どちらで始めますか？</h2>
+        <button class="lcard" onclick="learnStep({ mode: 'continue', step: 'who' })">今の${nm}を育てる<small>今の姿・声・人柄を引き継いで、足りないところを伸ばします</small></button>
+        <button class="lcard" onclick="chooseNew()">新しく作る<small>まっさらから作ります。今の${nm}は、保存するまで控えに残ります</small></button>`;
+    } else if (L.step === "who" && L.mode === "new") {
+      P.innerHTML = `<h2>誰を残しますか？</h2>
+        <button class="lcard" onclick="learnStep({ who: 'self', step: 'work' })">自分を残す<small>質問に答えて話すと、あなたの姿・声・人柄が育ちます（カメラを使います）</small></button>
+        <button class="lcard" onclick="learnStep({ who: 'other', step: 'work' })">大切な人を残す<small>その人の写真・動画・音声・文章を入れて形にします</small></button>`;
+    } else if (L.step === "who") {
+      P.innerHTML = `<h2>今の${nm}は、あなたですか？</h2>
+        <p style="text-align:center;color:var(--text3);font-size:13px">答えによって、育て方が変わります</p>
+        <div class="lrow"><button class="lcard primary" onclick="learnStep({ who: 'self', step: 'work' })">はい、私です</button>
+        <button class="lcard" onclick="learnStep({ who: 'other', step: 'work' })">いいえ、ほかの人です</button></div>
+        <button class="lmore" onclick="learnStep({ step: 'choose' })">選び直す</button>`;
+    } else if (L.who === "self") {
+      P.innerHTML = `<h2>あなたのことを教えてください</h2>
+        <button class="lcard primary" onclick="startInterview()">インタビューを始める<small>カメラに映りながら、質問に話して答えます。答えから人柄が育ちます</small></button>
+        <div class="ltools">
+          <button class="lcard" onclick="openCamera('face')">姿: 自分の写真を撮る</button>
+          <button class="lcard" onclick="location.href='/static/prep.html'">声: 動画か音声から学習</button>
+          <button class="lcard" onclick="pickMaterial('.txt,.md,.pdf,image/*')">人柄: 文章や写真を入れる</button>
+          <button class="lcard" onclick="adjustPersona()">人柄: 話し方を直す</button>
+        </div>
+        <div class="lfoot"><span>話す声 <select id="voiceSelect" onchange="selectVoice(this.value)"></select></span>${redo}</div>`;
+      loadVoices();
+    } else {
+      P.innerHTML = `<h2>その人のものを入れてください</h2>
+        <div class="ltools">
+          <button class="lcard" onclick="document.getElementById('avatarInput').click()">姿: 写真から顔を作る</button>
+          <button class="lcard" onclick="location.href='/static/prep.html'">声: 動画か音声から学習</button>
+          <button class="lcard" onclick="pickMaterial('.txt,.md,.pdf,image/*')">人柄: 文章や写真を入れる</button>
+          <button class="lcard" onclick="startInterview()">人柄: インタビューに答える</button>
+          <button class="lcard" onclick="adjustPersona()">人柄: 話し方を直す</button>
+        </div>
+        <div class="lfoot"><span>話す声 <select id="voiceSelect" onchange="selectVoice(this.value)"></select></span>${redo}</div>`;
+      loadVoices();
+    }
+  }
+  async function enterLearn() {
+    closeMenus();
+    if (VM.on) endVoice();
+    await waitIdle();
+    notice("🎓 今の姿・声・人柄を控えています...", 0);
+    try {
+      const r = await fetch("/api/learn/start", { method: "POST" });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "学習の画面を開けませんでした");
+      hideNotice();
+      applyLearn(d);
+      loadProgress();
+    } catch (e) { notice("⚠️ " + e.message, 8000); }
+  }
+  async function learnStep(body) {
+    const r = await fetch("/api/learn/step", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || "うまくいきませんでした");
+    if (d.idle_video_url) await showReadyFace(d.idle_video_url);
+    applyLearn(d);
+    return d;
+  }
+  async function chooseNew() {
+    if (!confirm("新しく作りますか？\n顔はマネキン・声は読み上げの声・人柄は空から始めます。\n今のアバターは控えに残り、戻る を押せば元に戻ります。")) return;
+    await waitIdle();
+    setControlsDisabled(true);
+    notice("🎓 まっさらにしています（数十秒）...", 0);
+    try {
+      const img = await fetch("/static/mannequin.jpg");
+      if (img.ok) siPreview(await img.blob());
+      await learnStep({ mode: "new", step: "who" });
+      notice("🎓 まっさらにしました。誰を残すか選んでください", 5000);
+    } catch (e) { notice("⚠️ " + e.message, 8000); }
+    finally { setControlsDisabled(false); loadProgress(); }
+  }
+  async function learnBack() {
+    const nothing = L.step === "choose" && !L.mode;
+    if (!nothing && !confirm("今回の学習をやめますか？\n学習を始める前のアバターに戻ります（ここで入れたものは使われません）")) return;
+    if (interview.on) await endInterview();
+    await waitIdle();
+    setControlsDisabled(true);
+    notice("↩ 学習を始める前に戻しています...", 0);
+    try {
+      const r = await fetch("/api/learn/cancel", { method: "POST" });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "戻せませんでした");
+      if (d.idle_video_url) await showReadyFace(d.idle_video_url);
+      else if (d.stream_id) {
+        const blob = await (await fetch("/api/stream/face?t=" + Date.now())).blob();
+        siPreview(blob);
+        await siStart(d.stream_id, blob);
+      }
+      applyLearn({ active: false });
+      notice("↩ " + d.message, 7000);
+    } catch (e) { notice("⚠️ " + e.message, 8000); }
+    finally { setControlsDisabled(false); loadProgress(); }
+  }
+  async function learnSave() {
+    if (interview.on) await endInterview();
+    try {
+      const r = await fetch("/api/learn/save", { method: "POST" });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "保存できませんでした");
+      applyLearn({ active: false });
+      notice("✅ " + d.message, 6000);
+    } catch (e) { notice("⚠️ " + e.message, 8000); refreshLearn(); }
+    loadProgress();
+  }
+  // 自分を残す インタビュー: カメラの映像を右下に小さく出す（録画して声・顔に使うのは次の段階）
+  let pipStream = null;
+  async function startCamPip() {
+    try {
+      pipStream = await navigator.mediaDevices.getUserMedia({ video: true });
+      const v = document.getElementById("camPip");
+      v.srcObject = pipStream; v.classList.add("on");
+    } catch (e) { notice("⚠️ カメラを使えませんでした（カメラなしで続けます）: " + e.message, 6000); }
+  }
+  function stopCamPip() {
+    if (pipStream) pipStream.getTracks().forEach(t => t.stop());
+    pipStream = null;
+    const v = document.getElementById("camPip");
+    v.srcObject = null; v.classList.remove("on");
+  }
+  // ホームの ＋: 見せたものを思い出として覚える（話している人を選んでいれば、その人の記憶に）
+  async function sendMemory(f) {
+    const note = prompt(f.type.startsWith("image/") ? "この写真の説明（いつ・どこで・誰と、など。なくても可）" : "このファイルの説明（なくても可）", "");
+    if (note === null) return;
+    const fd = new FormData();
+    fd.append("file", f); fd.append("note", note);
+    fd.append("speaker_id", document.getElementById("speakerSelect").value || "guest");
+    notice(`💭 「${f.name}」を見ています...`, 0);
+    try {
+      const r = await fetch("/api/memory/material", { method: "POST", body: fd });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "覚えられませんでした");
+      notice("💭 思い出として覚えました（姿・声・人柄は変わりません）:\n" + d.added.map(x => "・" + x).join("\n"), 8000);
+    } catch (e) { notice("⚠️ " + e.message); }
+  }
+  refreshLearn();
+
+  // ====================================================
+  // 声で話す（2026-12-15）: マイクを入れたまま、話す → 返事を聞く → また話す。終わる でホームの入力箱に戻る
+  // ====================================================
+  const VM = { on: false, muted: false };
+  function startVoice() {
+    if (!recognition) { notice("このブラウザでは声で話せません（Chrome か Edge で開いてください）", 6000); return; }
+    ensureAudioCtx();
+    VM.on = true; VM.muted = false;
+    document.getElementById("voiceBar").classList.remove("quiet");
+    document.body.classList.add("voice");
+    voiceListen();
+  }
+  function voiceListen() {
+    if (!VM.on || VM.muted) return;
+    waitIdle().then(() => {
+      if (!VM.on || VM.muted || isListening || turnBusy) return;
+      textInput.value = "";
+      document.getElementById("voiceText").innerText = "";
+      try { recognition.start(); } catch (e) {}
+    });
+  }
+  function endVoice() {
+    VM.on = false;
+    document.body.classList.remove("voice");
+    textInput.value = "";
+    document.getElementById("voiceText").innerText = "";
+    if (isListening && recognition) recognition.abort();
+    updateTyping();
+  }
+  function toggleVoiceMute() {
+    VM.muted = !VM.muted;
+    document.getElementById("voiceBar").classList.toggle("quiet", VM.muted);
+    if (VM.muted) { textInput.value = ""; if (isListening) recognition.abort(); }
+    else voiceListen();
+  }
+
 
   // Colab URL の自動監視と手動変更
   // 話している人（家族ごとに会話を覚える）。選択はこのブラウザに記憶

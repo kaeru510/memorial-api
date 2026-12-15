@@ -131,6 +131,7 @@ import brain
 import prep
 import avatar_pack
 import undo_log
+import learn
 _chat_sessions = {}  # person_id -> (brain.version, chat)
 
 def get_chat(person_id):
@@ -977,10 +978,12 @@ def say_vc_stream(req, t_send):
 @app.post("/chat_stream")
 def chat_stream(req: ChatStreamRequest):
     t_send = time.time()
-    if req.mode == "say" and VOICE_ENGINE == "live_vc" and colab_vc_ready:
+    # 学習した声は手元にモデルがあるときだけ使う（学習画面で 新しく作る を選ぶと声のモデルを外す。GPU にはまだ前の声が残っている）
+    use_vc = VOICE_ENGINE == "live_vc" and colab_vc_ready and os.path.exists(VC_MODEL_PATH)
+    if req.mode == "say" and use_vc:
         return StreamingResponse(say_vc_stream(req, t_send), media_type="application/x-ndjson")
 
-    if VOICE_ENGINE == "live_vc" and colab_vc_ready:
+    if use_vc:
         def live_event_stream():
             total_start = time.time()
             print("\n" + "=" * 50)
@@ -1367,9 +1370,9 @@ class PersonaExtraRequest(BaseModel):
     relation: str = ""
 
 @app.post("/api/persona/followups")
-def api_persona_followups():
-    """AI が今の答えから、次に聞くとよい質問を作る"""
-    return {"questions": brain.ai_followups(gemini_client, GEMINI_MODEL)}
+def api_persona_followups(self_mode: int = 0):
+    """AI が今の答えから、次に聞くとよい質問を作る。self_mode=1 は本人が自分のことを答える（学習画面の 自分を残す）"""
+    return {"questions": brain.ai_followups(gemini_client, GEMINI_MODEL, self_mode=bool(self_mode))}
 
 @app.post("/api/persona/extra")
 def api_persona_extra(req: PersonaExtraRequest):
@@ -1401,6 +1404,21 @@ def api_persona_material(file: UploadFile = File(...), note: str = Form(""), res
         raise HTTPException(status_code=400, detail="20 MB までのファイルにしてください")
     try:
         return brain.add_material(gemini_client, GEMINI_MODEL, file.filename, mime, content, note, respondent, relation)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+@app.post("/api/memory/material")
+def api_memory_material(file: UploadFile = File(...), note: str = Form(""), speaker_id: str = Form("")):
+    """ホームで渡した写真・資料を思い出として覚える（2026-12-15）。姿・声・人柄は変えない"""
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    mime = MATERIAL_TYPES.get(ext) or (file.content_type if (file.content_type or "").startswith(("image/", "text/")) else None)
+    if not mime:
+        raise HTTPException(status_code=400, detail="写真（.jpg .png）・文章（.txt）・PDF を入れてください")
+    content = file.file.read()
+    if len(content) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="20 MB までのファイルにしてください")
+    try:
+        return {"added": brain.add_memory_material(gemini_client, GEMINI_MODEL, file.filename, mime, content, note, speaker_id)}
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
@@ -1800,3 +1818,11 @@ def set_colab_url(req: SetUrlRequest):
         pass
     return {"status": "success", "url": COLAB_GRADIO_URL}
 
+
+# 学習画面（2026-12-15）: 入ったときの顔・声・人柄を控え、戻る で全部取り消す・保存 でそのまま使う
+learn.init(base_dir=BASE_DIR, face_img=FACE_IMG_PATH, copy_dir=avatar_pack.COPY_DIR, vc_dir=os.path.dirname(VC_MODEL_PATH),
+           face_change=face_change, install_face_pack=install_face_pack, start_face_stream=start_face_stream,
+           mannequin_pack=MANNEQUIN_PACK, mannequin_img=os.path.join(MANNEQUIN_DIR, "mannequin.jpg"),
+           colab_url=fetch_latest_colab_url, upload_voice=upload_vc_model, progress=api_progress,
+           trial_active=prep.trial_active)
+app.include_router(learn.router)

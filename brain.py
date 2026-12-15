@@ -23,6 +23,8 @@ PEOPLE_PATH = os.path.join(BRAIN_DIR, "people.json")
 LOG_DIR = os.path.join(BRAIN_DIR, "logs")
 HISTORY_DIR = os.path.join(BRAIN_DIR, "persona_history")  # 人物設定の前の版（1つ前に戻すため）
 HISTORY_KEEP = 30
+SHARED_MEMORY_PATH = os.path.join(BRAIN_DIR, "shared_memory.json")  # ホームで見せてもらったもの（話している人を選んでいないとき）
+MAX_SHARED_MEMORY = 40
 GUEST_ID = "guest"
 MEMORY_UPDATE_EVERY = 4      # 何往復ごとに記憶を更新するか
 MAX_FACTS = 40
@@ -238,6 +240,35 @@ def undo():
     return {**data, "completeness": completeness(data["responses"])}
 
 
+def reset_persona():
+    """新しく作る（2026-12-15 学習画面）: 人柄を空にする。今の人柄は前の版に残す"""
+    with _lock:
+        _save_history()
+        _write(PERSONA_PATH, {"answers": {}, "prompt": "", "updated": None})
+        _bump()
+
+
+def persona_bytes():
+    """今の人柄のファイルの中身（学習画面の控えと比べるため）。なければ None"""
+    try:
+        with open(PERSONA_PATH, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def restore_persona(content):
+    """学習画面の 戻る: 控えた人柄に戻す（content が None なら空の人柄）。今の人柄は前の版に残す"""
+    with _lock:
+        _save_history()
+        if content is None:
+            _write(PERSONA_PATH, {"answers": {}, "prompt": "", "updated": None})
+        else:
+            with open(PERSONA_PATH, "wb") as f:
+                f.write(content)
+        _bump()
+
+
 def _overlap(a, b):
     """a の2文字の組のうち、b にもあるものの割合（言い換えた重複を見分ける）"""
     pa = {a[i:i + 2] for i in range(len(a) - 1)}
@@ -293,6 +324,54 @@ def add_material(client, model, name, mime, content, note="", respondent="", rel
     return {**_rebuild(client, model, data), "added": facts}
 
 
+def shared_memory():
+    return _read(SHARED_MEMORY_PATH, [])
+
+
+def add_memory_material(client, model, name, mime, content, note="", pid=""):
+    """ホームで渡した写真・資料を思い出として覚える（2026-12-15）。姿・声・人柄は変えない。
+    話している人を選んでいればその人の記憶に、選んでいなければみんなの思い出に、誰が見せたかを付けて残す"""
+    from google.genai import types
+    person = list_people().get(pid) if pid and pid != GUEST_ID else None
+    who = person.get("name", "") if person else ""
+    instruction = (
+        "あなたはある人物になりきって会話する AI の記録係です。いま話している相手が、次の" +
+        ("写真" if mime.startswith("image/") else "資料") + "を見せてくれました。\n"
+        "あとで会話の中で思い出せるように、見せてもらったものを短い箇条書きで記録してください。\n"
+        "条件:\n"
+        "・「〜を見せてくれた」「〜と話していた」のように、見せてもらった出来事として書く\n"
+        "・写っているもの・書いてあることと、相手の説明から分かることだけ。推測で事実を作らない\n"
+        "・服の色や背景のような、話題にならない見た目のことは書かない\n"
+        "・1項目は60字以内、最大5項目\n"
+        "・出力は JSON の配列（文字列の配列）\n"
+        + (f"\n相手の説明: {note}\n" if note else "")
+    )
+    if mime.startswith("text/"):
+        parts = [instruction + "\n【資料】\n" + content.decode("utf-8", errors="replace")[:20000]]
+    else:
+        parts = [types.Part.from_bytes(data=content, mime_type=mime), instruction]
+    res = client.models.generate_content(model=model, contents=parts, config=types.GenerateContentConfig(
+        temperature=0.2, max_output_tokens=800, response_mime_type="application/json"))
+    facts = [str(x).strip() for x in json.loads(res.text or "[]") if str(x).strip()][:5]
+    if note.strip():
+        facts = [f"見せてくれたもの（{name}）: {note.strip()[:200]}"] + [f for f in facts if _overlap(f, note) < 0.5]
+    if not facts:
+        raise ValueError("見せてもらったものから、覚えておけることが見つかりませんでした。説明を付けてください")
+    now = time.strftime("%Y-%m-%d %H:%M")
+    if person:
+        people = list_people()
+        people[pid]["facts"] = (people[pid].get("facts", []) + [f"{now[:10]} {f}" for f in facts])[-MAX_FACTS:]
+        with _lock:
+            _write(PEOPLE_PATH, people)
+            _bump()
+    else:
+        mem = shared_memory() + [{"who": who, "text": f, "source": name, "time": now} for f in facts]
+        with _lock:
+            _write(SHARED_MEMORY_PATH, mem[-MAX_SHARED_MEMORY:])
+            _bump()
+    return facts
+
+
 def adjust(client, model, text, respondent="", relation=""):
     """家族の言葉での直し（例: もっとくだけた話し方に）を残して人物設定を作り直す"""
     data = get_persona()
@@ -331,10 +410,26 @@ def _known(data):
     return "\n".join(lines) + ("\n\n" + _extra_text(data) if _extra_text(data) else "")
 
 
-def ai_followups(client, model, n=5):
-    """今の答えを読んで、この人らしく話すためにまだ足りない情報を聞く質問を n 個作る"""
+def ai_followups(client, model, n=5, self_mode=False):
+    """今の答えを読んで、この人らしく話すためにまだ足りない情報を聞く質問を n 個作る。
+    self_mode: 本人が自分のことを答える（2026-12-15 学習画面の 自分を残す）。質問は本人に「あなたは〜」と聞く"""
     data = get_persona()
     asked = [q["label"] for q in PERSONA_QUESTIONS] + [e["q"] for e in data.get("extra", [])]
+    if self_mode:
+        instruction = (
+            "ある人が、自分自身を AI として残そうとしています。AI はこの人になりきって家族と話します。以下はこれまでに分かったこの人の情報です。\n"
+            f"この人らしい話し方・考え方・反応を再現するために、本人に聞く質問を {n} 個作ってください。\n"
+            "条件:\n"
+            "・本人に「あなたは〜」と直接聞く、話して答えやすい具体的で短い質問にする（はい/いいえで終わらない）\n"
+            "・思い出話を引き出す質問を半分以上にする（話している声・表情も残すので、長く話せる質問がよい）\n"
+            "・話し方（言い回し、相づち、笑い方、怒り方、ほめ方）が分かる質問を必ず含める\n"
+            "・答えにくい話題（病気・お金・争いごとなど）は聞かない\n"
+            "・すでに聞いた質問と同じことは聞かない\n"
+            '・出力は JSON の配列で、各要素は {"q": 質問, "why": この質問で何が分かるか（20字以内）}\n\n'
+            f"【すでに聞いた質問】\n" + "\n".join(f"- {a}" for a in asked) + f"\n\n【分かっている情報】\n{_known(data) or '（まだ何もない）'}"
+        )
+        items = _ask_json(client, model, instruction)
+        return [{"q": str(i.get("q", "")).strip(), "why": str(i.get("why", "")).strip()} for i in items if i.get("q")][:n]
     instruction = (
         "ある実在の人物になりきって家族と会話する AI を作っています。以下は家族が答えたその人物の情報です。\n"
         f"その人らしい話し方・考え方・反応を再現するために、まだ足りない情報を聞く質問を {n} 個作ってください。\n"
@@ -465,6 +560,10 @@ def build_system_instruction(base_rules, pid):
         parts.append("覚えていることは、会話の流れに合うときだけ自然に話題にしてください。毎回持ち出す必要はありません。")
     else:
         parts.append("【今話している相手】名前の分からない来客です。")
+    shared = shared_memory()
+    if shared:
+        parts.append("【見せてもらったもの（話した相手は分からない）】\n" + "\n".join(f"・{m['time'][:10]} {m['text']}" for m in shared[-20:])
+                     + "\nこれは思い出として、話の流れに合うときだけ話題にしてください。")
     parts.append(base_rules)
     return "\n\n".join(parts)
 
