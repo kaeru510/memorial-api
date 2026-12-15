@@ -27,7 +27,29 @@
     .icon-btn:disabled { opacity: .38; cursor: default; background: transparent; }
     .icon-btn svg { width: 24px; height: 24px; fill: currentColor; }
     .title { flex: 1; display: flex; flex-direction: column; justify-content: center; padding-left: 4px; min-width: 0; }
-    .title .name { font-size: 20px; color: var(--text); line-height: 1.2; }
+    .title .name { font-size: 20px; color: var(--text); line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    /* モデルの切り替え（2026-12-15、Gemini のモデルを選ぶところと同じ場所） */
+    .model-btn { align-self: flex-start; max-width: 100%; background: transparent; border: 0; color: var(--text); display: inline-flex;
+                 align-items: center; gap: 2px; cursor: pointer; padding: 4px 6px 4px 2px; border-radius: 10px; font: inherit; }
+    .model-btn:hover { background: rgba(227,227,227,.06); }
+    .model-btn svg { width: 22px; height: 22px; fill: var(--text2); flex: none; }
+    body.voice .model-btn svg { display: none; }
+    .sheet-title { font-size: 16px; text-align: center; margin: 0 0 12px; color: var(--text); }
+    .mrow { display: flex; align-items: center; gap: 14px; width: 100%; background: transparent; border: 0; color: var(--text);
+            padding: 10px 12px; border-radius: 14px; cursor: pointer; font-size: 15px; text-align: left; font-family: inherit; }
+    .mrow:hover { background: rgba(227,227,227,.06); }
+    .mrow img, .mrow .mnew { width: 44px; height: 44px; border-radius: 50%; object-fit: cover; background: var(--surface2); flex: none;
+                             display: flex; align-items: center; justify-content: center; }
+    .mrow .mnew svg { width: 22px; height: 22px; fill: var(--text2); }
+    .mrow .mcheck { margin-left: auto; width: 22px; height: 22px; fill: var(--accent); flex: none; }
+    .set-sec { color: var(--text3); font-size: 12px; padding: 14px 4px 6px; }
+    .set-row { display: flex; align-items: center; gap: 10px; padding: 6px 4px; font-size: 14px; color: var(--text); }
+    .set-row input[type=text], .set-row select { flex: 1; min-width: 0; height: 36px; background: var(--surface2); border: 0; border-radius: 10px;
+                                                  color: var(--text); padding: 0 12px; font-size: 14px; font-family: inherit; }
+    .set-row .pill-btn { height: 34px; padding: 0 14px; font-size: 13px; margin: 0; }
+    .set-note { font-size: 12px; color: var(--text3); padding: 2px 4px; white-space: pre-line; }
+    .set-link { display: block; color: var(--text); text-decoration: none; padding: 10px 4px; font-size: 14px; }
+    .imp-face { width: 120px; height: 120px; border-radius: 16px; object-fit: cover; display: block; margin: 0 auto 10px; background: var(--surface2); }
     .progress-row { display: flex; gap: 10px; margin-top: 4px; }
     .prog { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--text3); }
     .prog .pbar { width: 28px; height: 3px; background: var(--surface3); border-radius: 2px; overflow: hidden; }
@@ -255,6 +277,8 @@
   <symbol id="i-edit" viewBox="0 0 24 24"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></symbol>
   <symbol id="i-skip" viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M16.59 8.59 12 13.17 7.41 8.59 6 10l6 6 6-6z"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></symbol>
   <symbol id="i-box" viewBox="0 0 24 24"><path d="M20 6h-8l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2zm-1 8h-3v3h-2v-3h-3v-2h3V9h2v3h3v2z"/></symbol>
   <symbol id="i-movie" viewBox="0 0 24 24"><path d="M18 4l2 4h-3l-2-4h-2l2 4h-3l-2-4H8l2 4H7L5 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V4h-4z"/></symbol>
@@ -269,9 +293,9 @@
   <div class="top-bar">
     <button class="icon-btn opener" title="メニュー" onclick="toggleDrop('moreMenu')"><svg><use href="#i-menu"/></svg></button>
     <div class="title">
-      <div class="name" id="avatarName">アバター</div>
+      <button class="model-btn" title="モデルを切り替える" onclick="openModelMenu()"><span class="name" id="avatarName"></span><svg><use href="#i-down"/></svg></button>
     </div>
-    <button class="pill-btn" id="learnBtn" onclick="enterLearn()" title="姿・声・人柄を育てる（学習の画面へ）"><svg><use href="#i-spark"/></svg>学習</button>
+    <button class="pill-btn" id="learnBtn" onclick="enterLearn('grow')" title="今のモデルの姿・声・人柄を育てる（学習の画面へ）"><svg><use href="#i-spark"/></svg>学習</button>
   </div>
 
   <div class="learn-bar" id="learnBar">
@@ -350,17 +374,51 @@
   <div class="prog-next" id="progNext"><span id="progNextText"></span><button class="pill-btn" id="progNextBtn" style="margin:0;background:var(--surface3)"></button></div>
 </div>
 <div class="drawer" id="moreMenu">
-  <div class="sec">話している人</div>
-  <div class="item"><svg><use href="#i-person"/></svg><select id="speakerSelect" onchange="saveSpeaker(this.value)"></select></div>
-  <div class="sec">準備・設定</div>
-  <a href="#" onclick="closeMenus(); enterLearn(); return false;"><svg><use href="#i-spark"/></svg>学習（姿・声・人柄を育てる）</a>
-  <a href="/static/persona.html"><svg><use href="#i-gear"/></svg>人格・家族の設定</a>
-  <a href="/static/avatar.html"><svg><use href="#i-box"/></svg>ファイルに書き出す・読み込む</a>
-  <div class="sec">GPU（口パク・学習した声）</div>
-  <div class="item" style="cursor:default"><svg><use href="#i-gear"/></svg><span id="gpuText" style="flex:1;font-size:13px;color:var(--text2)">確かめています...</span>
-    <button class="pill-btn" id="gpuBtn" style="height:32px;padding:0 12px;font-size:13px;margin:0" onclick="toggleGpu()">起動</button></div>
-  <div class="foot"><span id="colabStatusText">Colab: 接続確認中...</span>
+  <div class="sec"></div>
+  <a href="#" onclick="closeMenus(); return false;"><svg><use href="#i-home"/></svg>ホーム</a>
+  <a href="#" onclick="openLearnPick(); return false;"><svg><use href="#i-spark"/></svg>学習</a>
+  <a href="#" onclick="openSettings(); return false;"><svg><use href="#i-gear"/></svg>設定</a>
+</div>
+<!-- モデル（2026-12-15）: ホームの名前から切り替える・≡ の学習でどれを育てるか選ぶ -->
+<div class="plus-menu" id="modelMenu">
+  <div class="sheet-handle"></div>
+  <div id="modelList"></div>
+</div>
+<div class="plus-menu" id="learnPick">
+  <div class="sheet-handle"></div>
+  <div class="sheet-title">どのモデルを学習しますか？</div>
+  <div id="learnPickList"></div>
+</div>
+<div class="plus-menu" id="settingsSheet" style="max-height:85vh;overflow-y:auto">
+  <div class="sheet-handle"></div>
+  <div class="sheet-title">設定</div>
+  <div class="set-sec">今のモデル</div>
+  <div class="set-row"><span>名前</span><input type="text" id="setName" maxlength="40"><button class="pill-btn" onclick="renameModel()">変える</button></div>
+  <div class="set-row"><span style="flex:1">ファイルに書き出す（別の PC で使う・控えに）</span><button class="pill-btn" onclick="exportModel()">書き出す</button></div>
+  <div class="set-note" id="exportState"></div>
+  <div class="set-sec">モデルを読み出す</div>
+  <div class="set-row"><span style="flex:1">書き出したファイルから一覧に足す</span><button class="pill-btn" onclick="pickImport()">選ぶ</button></div>
+  <div class="set-note" id="importState"></div>
+  <input type="file" id="importInput" accept=".zip" style="display:none" onchange="checkImport(this)">
+  <div class="set-sec">話している人（いずれカメラで見分けます）</div>
+  <div class="set-row"><select id="speakerSelect" onchange="saveSpeaker(this.value)"></select></div>
+  <div class="set-sec">GPU（口パク・学習した声）</div>
+  <div class="set-row"><span id="gpuText" style="flex:1;color:var(--text2)">確かめています...</span>
+    <button class="pill-btn" id="gpuBtn" onclick="toggleGpu()">起動</button></div>
+  <div class="set-sec">そのほか</div>
+  <a class="set-link" href="/static/persona.html">人格・家族の設定</a>
+  <div class="set-note"><span id="colabStatusText">Colab: 接続確認中...</span>
     <button class="colab-edit-btn" onclick="editColabUrl()" title="Colab URLを手動で変更">URL変更</button></div>
+</div>
+<div class="plus-menu" id="importSheet">
+  <div class="sheet-handle"></div>
+  <div class="sheet-title">このモデルを読み出しますか？</div>
+  <img class="imp-face" id="impFace" alt="">
+  <div class="set-note" id="impSummary" style="text-align:center;margin-bottom:8px"></div>
+  <div class="set-row"><span>名前</span><input type="text" id="impName" maxlength="40" placeholder="モデルの名前"></div>
+  <div class="set-row" style="justify-content:center;gap:12px;padding-top:12px">
+    <button class="pill-btn" onclick="closeMenus()">やめる</button>
+    <button class="pill-btn" style="background:var(--accent);color:#062e6f" onclick="confirmImport()">一覧に足す</button></div>
 </div>
 <div class="toast" id="toast"></div>
 <div class="cam-modal" id="camModal">
@@ -379,10 +437,12 @@
 
   // 待機動画を Colab の口パク合成元と同じものに同期（顔の見た目を一致させ、切り替え時の違和感をなくす）
   // ※ 待機動画は会話中も裏で再生し続け、その再生位置を口パク動画のコマ位置合わせの時計として使う
+  let faceGen = 0;  // 顔を替えるたびに増やす（開いたときの受け取りが、切り替えたあとに届いても使わない。2026-12-15）
+  const faceGenAtOpen = faceGen;
   fetch("/api/sync_idle", { method: "POST" })
     .then(res => res.json())
     .then(data => {
-      if (data.status === "success") {
+      if (data.status === "success" && faceGen === faceGenAtOpen) {
         idleVideo.src = data.idle_video_url;
         idleVideo.play().catch(() => {});
         setupEmotionIdle(data.emotion_video_urls || {});
@@ -439,10 +499,11 @@
   // マネキンから始める: 前もって作ったマネキンの顔に替える（今の顔は控えに残る）
   // 描き終わっている顔（マネキン・戻る で戻した顔）に切り替えたあと、その待機動画を出す
   async function showReadyFace(idleUrl) {
+    const gen = ++faceGen;
     SI.active = false; SI.id = SI.id + 0.5; SI.preview = null;
     idleVideo.src = idleUrl; idleVideo.load(); await idleVideo.play().catch(() => {});
     const sy = await (await fetch("/api/sync_idle", { method: "POST" })).json().catch(() => ({}));
-    if (sy.status === "success") setupEmotionIdle(sy.emotion_video_urls || {});
+    if (sy.status === "success" && gen === faceGen) setupEmotionIdle(sy.emotion_video_urls || {});
     document.querySelector(".avatar-viewport").classList.remove("stream-on");
   }
 
@@ -1620,7 +1681,8 @@
       loadVoices();
     }
   }
-  async function enterLearn() {
+  // how: grow = 今のモデルを育てる（ホームの 学習 ボタン・≡ で選んだモデル）、new = 新しく作る（≡ の 学習 で選んだ）
+  async function enterLearn(how = "grow") {
     closeMenus();
     if (VM.on) endVoice();
     await waitIdle();
@@ -1632,6 +1694,9 @@
       hideNotice();
       applyLearn(d);
       loadProgress();
+      // 何を育てるかはもう分かっているので、はじめの 育てる/新しく作る は聞かない
+      if (how === "new" && L.mode !== "new") await chooseNew(true);
+      else if (how === "grow" && L.step === "choose") await learnStep({ mode: "continue", step: "who" });
     } catch (e) { notice("⚠️ " + e.message, 8000); }
   }
   async function learnStep(body) {
@@ -1642,8 +1707,8 @@
     applyLearn(d);
     return d;
   }
-  async function chooseNew() {
-    if (!confirm("新しく作りますか？\n顔はマネキン・声は読み上げの声・人柄は空から始めます。\n今のアバターは控えに残り、戻る を押せば元に戻ります。")) return;
+  async function chooseNew(asked = false) {
+    if (!asked && !confirm("新しく作りますか？\n顔はマネキン・声は読み上げの声・人柄は空から始めます。\n今のアバターは控えに残り、戻る を押せば元に戻ります。")) return;
     await waitIdle();
     setControlsDisabled(true);
     notice("🎓 まっさらにしています（数十秒）...", 0);
@@ -1680,10 +1745,17 @@
   async function learnSave() {
     if (interview.on) await endInterview();
     try {
-      const r = await fetch("/api/learn/save", { method: "POST" });
+      let name = "";
+      if (L.mode === "new") {  // 新しく作ったものは、一覧に新しいモデルとして足す
+        name = prompt("新しいモデルの名前", L.who === "self" ? "わたし" : "");
+        if (name === null) return;
+      }
+      const r = await fetch("/api/learn/save", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                 body: JSON.stringify({ name }) });
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || "保存できませんでした");
       applyLearn({ active: false });
+      loadModels();
       notice("✅ " + d.message, 6000);
     } catch (e) { notice("⚠️ " + e.message, 8000); refreshLearn(); }
     loadProgress();
@@ -1763,6 +1835,135 @@
     inputRow.classList.remove("has-attach");
   }
   refreshLearn();
+
+  // ====================================================
+  // モデル（2026-12-15 山田さん: ホームで切り替える・≡ の学習ではどれを育てるか聞く・設定で読み出す）
+  // ====================================================
+  let MODELS = { current: null, models: [] };
+  async function loadModels() {
+    try { MODELS = await (await fetch("/api/models")).json(); } catch (e) { return; }
+    showModelName();
+  }
+  function showModelName() {
+    const cur = MODELS.models.find(m => m.current);
+    document.getElementById("avatarName").innerText = cur ? cur.name : "アバター";
+  }
+  function modelRows(pick, withNew) {
+    const t = Date.now();
+    return MODELS.models.map(m => `<button class="mrow" onclick="${pick}('${m.id}')"><img src="${m.face_url}?t=${t}" alt="">` +
+      `<span>${esc(m.name)}</span>${m.current ? '<svg class="mcheck"><use href="#i-check"/></svg>' : ""}</button>`).join("") +
+      (withNew ? `<button class="mrow" onclick="pickLearn('new')"><span class="mnew"><svg><use href="#i-plus"/></svg></span><span>新しく作る</span></button>` : "");
+  }
+  function openSheet(id) {
+    closeMenus();
+    document.getElementById(id).classList.add("open");
+    scrim.classList.add("on");
+  }
+  async function openModelMenu() {
+    await loadModels();
+    document.getElementById("modelList").innerHTML = modelRows("switchModel", false);
+    openSheet("modelMenu");
+  }
+  async function switchModel(id) {
+    closeMenus();
+    if (id === MODELS.current) return true;
+    if (VM.on) endVoice();
+    await waitIdle();
+    setControlsDisabled(true);
+    try {
+      const r = await fetch("/api/models/switch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "切り替えられませんでした");
+      MODELS = d;
+      showModelName();
+      subtitle.innerText = ""; subtitle.title = "";
+      await showReadyFace(d.idle_video_url);  // 新しいモデルの顔（GPU への声と顔は裏で送る）
+      setupEmotionIdle(d.emotion_video_urls || {});
+      loadSpeakers();
+      loadProgress();
+      return true;
+    } catch (e) { notice("⚠️ " + e.message, 6000); return false; }
+    finally { setControlsDisabled(false); }
+  }
+  async function openLearnPick() {
+    await loadModels();
+    document.getElementById("learnPickList").innerHTML = modelRows("pickLearn", true);
+    openSheet("learnPick");
+  }
+  async function pickLearn(id) {
+    closeMenus();
+    if (id === "new") return enterLearn("new");
+    if (!(await switchModel(id))) return;
+    enterLearn("grow");
+  }
+  // 設定
+  async function openSettings() {
+    await loadModels();
+    const cur = MODELS.models.find(m => m.current);
+    document.getElementById("setName").value = cur ? cur.name : "";
+    openSheet("settingsSheet");
+    loadGpu();
+  }
+  async function renameModel() {
+    const name = document.getElementById("setName").value.trim();
+    if (!name || !MODELS.current) return;
+    const r = await fetch("/api/models/rename", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                  body: JSON.stringify({ id: MODELS.current, name }) });
+    if (r.ok) { MODELS = await r.json(); showModelName(); notice("名前を変えました", 3000); }
+    else notice("⚠️ " + ((await r.json()).detail || "変えられませんでした"));
+  }
+  async function exportModel() {
+    const st = document.getElementById("exportState");
+    const cur = MODELS.models.find(m => m.current);
+    try {
+      const r = await fetch("/api/avatar/export?name=" + encodeURIComponent(cur ? cur.name : ""), { method: "POST" });
+      if (!r.ok) throw new Error((await r.json()).detail || "書き出せませんでした");
+      st.innerText = "書き出しています...";
+      for (;;) {
+        await new Promise(res => setTimeout(res, 1500));
+        const j = (await (await fetch("/api/avatar/state")).json()).job;
+        st.innerText = j.detail || "";
+        if (j.state === "done") { location.href = "/api/avatar/export/file"; break; }
+        if (j.state === "error") throw new Error(j.detail);
+      }
+    } catch (e) { st.innerText = "⚠️ " + e.message; }
+  }
+  let IMP = null;
+  function pickImport() { const i = document.getElementById("importInput"); i.value = ""; i.click(); }
+  async function checkImport(input) {
+    const f = input.files[0];
+    if (!f) return;
+    const st = document.getElementById("importState");
+    st.innerText = "中身を確かめています...";
+    try {
+      const fd = new FormData();
+      fd.append("file", f);
+      const r = await fetch("/api/models/import", { method: "POST", body: fd });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "読み出せませんでした");
+      st.innerText = "";
+      IMP = d;
+      document.getElementById("impFace").src = d.face_url;
+      document.getElementById("impName").value = d.name || "";
+      document.getElementById("impSummary").innerText = Object.entries(d.summary || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+      openSheet("importSheet");
+    } catch (e) { st.innerText = "⚠️ " + e.message; }
+  }
+  async function confirmImport() {
+    if (!IMP) return;
+    const name = document.getElementById("impName").value.trim();
+    if (!name) { notice("名前を入れてください", 3000); return; }
+    try {
+      const r = await fetch("/api/models/import/confirm", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                            body: JSON.stringify({ token: IMP.token, name }) });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "読み出せませんでした");
+      MODELS = d; IMP = null;
+      closeMenus();
+      notice(`${name} を一覧に足しました。上の名前を押すと切り替えられます`, 6000);
+    } catch (e) { notice("⚠️ " + e.message, 6000); }
+  }
+  loadModels();
 
   // ====================================================
   // 声で話す（2026-12-15）: マイクを入れたまま、話す → 返事を聞く → また話す。終わる でホームの入力箱に戻る

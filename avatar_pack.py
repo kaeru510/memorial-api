@@ -209,6 +209,7 @@ def current_items():
     b = CFG["brain_dir"]
     add("persona/persona.json", os.path.join(b, "persona.json"))
     add("persona/people.json", os.path.join(b, "people.json"))
+    add("persona/shared_memory.json", os.path.join(b, "shared_memory.json"))  # ホームで見せてもらった思い出（2026-12-15）
     logs = os.path.join(b, "logs")
     if os.path.isdir(logs):
         for n in sorted(os.listdir(logs)):
@@ -290,7 +291,7 @@ def check_zip(path):
             raise RuntimeError(f"新しい版（{m.get('version')}）のファイルです。アプリを新しくしてください")
         allowed = (["face/face.jpg"] + [f"face/colab/{n}" for n in COLAB_FILES + ["avatar.json"]]
                    + [f"face/idle/{n}" for n in IDLE_FILES] + [f"voice/{n}" for n in VOICE_FILES]
-                   + ["persona/persona.json", "persona/people.json"])
+                   + ["persona/persona.json", "persona/people.json", "persona/shared_memory.json"])
         for arc, meta in m["files"].items():
             ok = arc in allowed or (arc.startswith("persona/logs/") and arc.endswith(".jsonl")
                                     and "/" not in arc[len("persona/logs/"):] and ".." not in arc)
@@ -306,6 +307,20 @@ def check_zip(path):
             if need not in m["files"]:
                 raise RuntimeError(f"{need} がありません")
     return m
+
+
+def install_targets():
+    """(ZIP の中の名前 → 今の場所) の一覧（会話の記憶 logs/ と顔の写しは別に入れ替える）"""
+    b = CFG["brain_dir"]
+    targets = {"face/face.jpg": CFG["face_path"]}
+    targets.update({f"face/idle/{n}": os.path.join(CFG["static_dir"], n) for n in IDLE_FILES})
+    targets.update({f"voice/{n}": os.path.join(CFG["vc_dir"], n) for n in VOICE_FILES})
+    targets.update({f"persona/{n}": os.path.join(b, n) for n in ("persona.json", "people.json", "shared_memory.json")})
+    return targets
+
+
+def logs_dir():
+    return os.path.join(CFG["brain_dir"], "logs")
 
 
 def backup_current():
@@ -334,11 +349,7 @@ def _import(path, m):
     backup = backup_current()
     job["detail"] = "入れ替えています..."
     b = CFG["brain_dir"]
-    targets = {"face/face.jpg": CFG["face_path"]}
-    targets.update({f"face/idle/{n}": os.path.join(CFG["static_dir"], n) for n in IDLE_FILES})
-    targets.update({f"voice/{n}": os.path.join(CFG["vc_dir"], n) for n in VOICE_FILES})
-    targets.update({"persona/persona.json": os.path.join(b, "persona.json"),
-                    "persona/people.json": os.path.join(b, "people.json")})
+    targets = install_targets()
     with zipfile.ZipFile(path) as z:
         # 顔の写しはまるごと入れ替え（前の顔の表情が残らないように）
         tmp = COPY_DIR + ".tmp"
@@ -410,8 +421,10 @@ def start(kind, target, arg):
 
 
 @router.post("/api/avatar/export")
-def api_export():
-    return start("export", export_worker, f"アバター_{time.strftime('%Y%m%d_%H%M%S')}.zip")
+def api_export(name: str = ""):
+    # ファイル名はモデルの名前（2026-12-15。読み出すときの名前になる）。ファイル名に使えない文字は _ に
+    safe = "".join("_" if c in '\\/:*?"<>|' else c for c in name.strip())[:40] or "アバター"
+    return start("export", export_worker, f"{safe}_{time.strftime('%Y%m%d_%H%M%S')}.zip")
 
 
 @router.get("/api/avatar/export/file")

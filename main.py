@@ -132,6 +132,7 @@ import prep
 import avatar_pack
 import undo_log
 import learn
+import models
 _chat_sessions = {}  # person_id -> (brain.version, chat)
 
 def get_chat(person_id):
@@ -733,11 +734,12 @@ def render_segment(index, wav_future, clock, emotion="normal"):
 colab_tts_ready = False
 colab_turn_support = False  # Colab 側が区間の並行依頼（turn_id）に対応しているか
 colab_vc_ready = False      # Colab 側の声変換（Live → 学習した声）が使えるか
+colab_vc_model_id = None    # Colab がいま使っている声の名札（モデルを切り替えた直後は前のモデルの声）
 remote_sec_ema = 1.0      # テキスト→動画（Colab 一括）の所要秒数の移動平均
 
 def poll_colab_tts():
     """Colab 側の GPU 音声合成の準備状況を定期確認（未準備・失敗時はローカルの CPU 合成を使う）"""
-    global colab_tts_ready, colab_turn_support, colab_vc_ready
+    global colab_tts_ready, colab_turn_support, colab_vc_ready, colab_vc_model_id
     last_detail, last_vc = None, None
     uploaded_to = None  # 学習した声のモデルを送った Colab の URL（起動し直したら送り直す）
     import colab_launch
@@ -764,6 +766,7 @@ def poll_colab_tts():
             print(f"🗣️ Colab GPU 音声合成: {'使用中' if ready else '未使用'} ({detail})")
         colab_tts_ready, last_detail = ready, detail
         colab_vc_ready = bool(vc.get("ready"))
+        colab_vc_model_id = vc.get("model_id")
         if VOICE_ENGINE == "live_vc":
             if vc.get("detail") != last_vc:
                 print(f"🎙️ Colab 声変換 (Live → 学習した声): {'使用中' if colab_vc_ready else '未使用'} ({vc.get('detail', 'なし')})")
@@ -798,6 +801,8 @@ def upload_vc_model(url):
                 files["settings"] = ("settings.json", open(VC_SETTINGS_PATH, "rb").read(), "application/json")
             res = requests.post(f"{url}/api/vc/upload", files=files, headers=TUNNEL_HEADERS, timeout=600)
         res.raise_for_status()
+        global colab_vc_model_id
+        colab_vc_model_id = local_vc_id()  # 送り終えたらすぐ使う（見回りの15秒を待たない）
         print(f"📤 学習した声のモデルを Colab に送りました（{time.time() - t:.0f}秒）")
     except Exception as e:
         print(f"⚠️ 学習した声のモデルの送信に失敗: {e}")
@@ -1043,7 +1048,8 @@ def say_vc_stream(req, t_send):
 def chat_stream(req: ChatStreamRequest):
     t_send = time.time()
     # 学習した声は手元にモデルがあるときだけ使う（学習画面で 新しく作る を選ぶと声のモデルを外す。GPU にはまだ前の声が残っている）
-    use_vc = VOICE_ENGINE == "live_vc" and colab_vc_ready and os.path.exists(VC_MODEL_PATH)
+    # モデルを切り替えた直後で GPU にまだ前のモデルの声があるときも使わない（ほかの人の声で話さないように。2026-12-15）
+    use_vc = VOICE_ENGINE == "live_vc" and colab_vc_ready and os.path.exists(VC_MODEL_PATH) and colab_vc_model_id == local_vc_id()
     if req.mode == "say" and use_vc:
         return StreamingResponse(say_vc_stream(req, t_send), media_type="application/x-ndjson")
 
@@ -1160,6 +1166,13 @@ def chat_stream(req: ChatStreamRequest):
 # 待機動画を Colab の口パク合成元ループと同期（顔の見た目・コマ位置を一致させる）
 # ====================================================
 def sync_idle_video():
+    # モデルの切り替えと同時に走らせない（受け取っている途中に切り替わると、前のモデルの顔の動画を書き込んでしまった。2026-12-15 試験）
+    with models._lock:
+        if models.state["face_pending"]:  # モデルを切り替えた直後で GPU はまだ前の顔（前の顔の待機動画で上書きしない）
+            raise RuntimeError("切り替えた顔を GPU に送っている途中です")
+        return _sync_idle_video()
+
+def _sync_idle_video():
     global IDLE_TOTAL_FRAMES, IDLE_FPS
     res = requests.get(f"{fetch_latest_colab_url()}/api/idle_video", headers=TUNNEL_HEADERS, timeout=30)
     res.raise_for_status()
@@ -1193,7 +1206,7 @@ def sync_idle_video():
 def api_sync_idle():
     try:
         emotions = sync_idle_video()
-        t = int(time.time())
+        t = time.time_ns()  # 毎回違う名前（同じ秒だとブラウザが前の動画を使い回す）
         return {"status": "success", "idle_video_url": f"/static/avatar_idle.mp4?t={t}",
                 "emotion_video_urls": {e: f"/static/avatar_idle_{e}.mp4?t={t}" for e in emotions}}
     except Exception as e:
@@ -1917,3 +1930,17 @@ learn.init(base_dir=BASE_DIR, face_img=FACE_IMG_PATH, copy_dir=avatar_pack.COPY_
            colab_url=fetch_latest_colab_url, upload_voice=upload_vc_model, progress=api_progress,
            trial_active=prep.trial_active)
 app.include_router(learn.router)
+
+# モデルの一覧（2026-12-15 山田さん: ホームでモデルを切り替える・設定で読み出す）
+def _after_model_install(av):
+    if av.get("frames"):
+        set_idle(av["frames"], av.get("fps") or 25.0)
+    brain._bump()  # 人柄・会話の記憶が替わった（Gemini の会話を作り直す）
+    _chat_sessions.clear()
+
+models.init(base_dir=BASE_DIR, learn_active=lambda: learn.state().get("active"), after_install=_after_model_install,
+            push_face=avatar_pack.push_copy, upload_voice=upload_vc_model, colab_url=fetch_latest_colab_url,
+            face_img=FACE_IMG_PATH, mannequin_img=os.path.join(MANNEQUIN_DIR, "mannequin.jpg"), static_dir=STATIC_DIR,
+            sync_idle=lambda: sync_idle_video(),
+            voice_on_gpu=lambda: colab_vc_ready and colab_vc_model_id == local_vc_id() and os.path.exists(VC_MODEL_PATH))
+app.include_router(models.router)

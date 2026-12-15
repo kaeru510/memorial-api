@@ -21,6 +21,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 import brain
+import models
 
 router = APIRouter()
 CFG = {}
@@ -113,10 +114,13 @@ def learn_state():
 @router.post("/api/learn/start")
 def learn_start():
     """学習画面に入る: 今の顔・声・人柄を控えに写す（まだ何も変えない）"""
-    with _lock:
+    models.ensure_library()
+    # モデルの切り替えと同時に走らせない（切り替えの途中の顔を控えに写してしまった。2026-12-15 試験）
+    with _lock, models._lock:
         s = state()
         if s.get("active") and os.path.isdir(CFG["ckpt"]):
             return _progress_view(s)  # 前に入ったまま（準備のページから戻ってきた など）
+        models.save_active()  # 今のモデルのフォルダを最新に（学習で変えても、一覧の前の版はそのまま）
         ck = CFG["ckpt"]
         if os.path.isdir(ck):
             shutil.rmtree(ck)
@@ -249,8 +253,12 @@ def learn_cancel():
         return {"message": msg, "changed": changed, **res}
 
 
+class SaveRequest(BaseModel):
+    name: str = ""  # モデルの名前（新しく作ったときは一覧に新しいモデルとして足す。2026-12-15）
+
+
 @router.post("/api/learn/save")
-def learn_save():
+def learn_save(req: SaveRequest | None = None):
     """保存: 学習画面で育てたものをそのまま使う。入る前の版は控えとして残す"""
     with _lock:
         v = _progress_view()
@@ -262,6 +270,8 @@ def learn_save():
         if os.path.isdir(CFG["ckpt"]):
             os.rename(CFG["ckpt"], _unique("保存する前_"))
             _keep_old("保存する前_")
+        mode = state().get("mode")
+        mid = models.after_learn_save("new" if mode == "new" else "grow", (req.name if req else "") or "")
         _save_state({"active": False})
-        print("🎓 学習したものを保存しました")
+        print(f"🎓 学習したものを保存しました（モデル {mid}）")
         return {"message": "保存しました。ホームの話し相手が新しくなりました"}
