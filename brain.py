@@ -592,6 +592,30 @@ def log_turn(pid, user_text, model_text):
         f.write(json.dumps({"t": now, "role": "model", "text": model_text}, ensure_ascii=False) + "\n")
 
 
+def replace_last_reply(pid, user_text, model_text):
+    """一番新しい返事を書き換える（声で話すでさえぎられたとき、実際に話したところまでにする。2026-12-15）。
+    一番新しい返事の1つ前が user_text の発言のときだけ書き換える"""
+    path = os.path.join(LOG_DIR, f"{pid}.jsonl")
+    with _lock:
+        if not os.path.exists(path):
+            return False
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        for i in range(len(lines) - 1, 0, -1):
+            row = json.loads(lines[i])
+            if row.get("role") != "model":
+                continue
+            prev = json.loads(lines[i - 1])
+            if prev.get("role") != "user" or prev.get("text") != user_text:
+                return False
+            row["text"] = model_text
+            lines[i] = json.dumps(row, ensure_ascii=False)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            return True
+    return False
+
+
 def maybe_update_memory(client, model, pid):
     """数往復ごとに、その相手について分かったことと要約を更新（会話を止めないよう別スレッドで呼ぶ）"""
     people = list_people()

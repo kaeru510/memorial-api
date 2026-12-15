@@ -650,6 +650,7 @@
       micBtn.classList.add("active");
       document.getElementById("liveMic").classList.add("on");
       updateTyping();
+      if (VM.barge && talkBusy()) return;  // アバターが話している間に聞いているときは、表示は お話し中 のまま
       statusDot.className = "status-dot listening";
       statusText.innerText = "聞いています...";
     };
@@ -664,6 +665,18 @@
           interim += transcript;
         }
       }
+      if (VM.barge) {
+        // 声で話すの聞き取りは、まだ本人の声と決まっていない状態で始める。
+        // アバターが返事を考えている・話している間: 本人が話し始めたと分かったら、アバターを止めてそのまま聞き続ける。
+        // スピーカーから出たアバター自身の声（話している文と同じ言葉）では止めない（2026-12-15）
+        if (talkBusy()) {
+          if (!isUserSpeech(finalTranscript + interim)) return;
+          cutTalk();
+        }
+        VM.barge = false;
+        statusDot.className = "status-dot listening";
+        statusText.innerText = "聞いています...";
+      }
       textInput.value = finalTranscript || interim;
       if (VM.on) document.getElementById("voiceText").innerText = textInput.value;
       if (interview.on) document.getElementById("liveAnswer").value = textInput.value;
@@ -674,10 +687,19 @@
 
     recognition.onend = () => {
       stopRecognition();
+      if (VM.barge) {
+        // アバターが話している間に聞いていたが、本人の声ではなかった（または何も聞こえなかった）→ 捨てて聞き直す
+        VM.barge = false;
+        textInput.value = "";
+        updateTyping();
+        if (VM.on) setTimeout(voiceListen, 300);
+        return;
+      }
       const recognizedText = textInput.value.trim();
       if (recognizedText) {
         const sent = sendMessage();
-        if (VM.on) sent.finally(voiceListen);  // 声で話す: 返事を話し終えたら、また聞く
+        // 声で話す: 返事を待つ間・話している間も聞く（話しかけたら止める）。終わったらまた聞く
+        if (VM.on) { setTimeout(voiceListen, 300); sent.finally(voiceListen); }
       } else if (VM.on) setTimeout(voiceListen, 300);
     };
   } else {
@@ -709,24 +731,78 @@
   // ====================================================
   // 区間動画の順次再生（2枚の video を交互に使い、つなぎ目なく切り替える）
   // ====================================================
-  let segQueue = [];        // 再生待ちの動画 (Blob URL)
+  let segQueue = [];        // 再生待ちの動画 {url, sub}
   let currentTalk = null;   // 再生中の video 要素
+  let currentSub = null;    // 再生中の区間の字幕（SUB の1つ）
   let flip = 0;
   let streamDone = true;    // サーバーから全区間を受け取り終えたか
 
-  function enqueueSegment(url) {
-    segQueue.push(url);
+  // ====================================================
+  // 字幕を話す速さで出す（2026-12-15 山田さん: 文字が声より先に出るので、話している言葉と同じ速さで）。
+  // 区間の文字と声の区切りは少しずれる（Live の文字起こしは声と別に届く）ので、区間ごとではなく返事全体で
+  // 「届いた文字数 ÷ 届いた声の長さ」の速さを出し、話し終えた声の長さ × その速さ の文字まで出す。戻ることはない
+  // ====================================================
+  const SUB = { segs: [], text: "", shown: 0, show: false, timer: null };
+  function subStart(show) {
+    clearInterval(SUB.timer);
+    SUB.segs = []; SUB.text = ""; SUB.shown = 0; SUB.show = show;
+    SUB.timer = show ? setInterval(subTick, 50) : null;
+  }
+  function subAdd(text) {
+    const e = { text, dur: null, t: null, v: null, ended: false };
+    SUB.segs.push(e);
+    SUB.text += text;
+    return e;
+  }
+  function subSpoken(e, now) {  // その区間で話し終えた秒数
+    if (e.v && !e.dur && isFinite(e.v.duration)) e.dur = e.v.duration;  // 今までの方式（音つき動画）
+    if (!e.dur) return 0;
+    if (e.t !== null) return Math.min(e.dur, Math.max(0, now - e.t));  // 声つき区間（Web Audio の時刻）
+    if (e.ended) return e.dur;
+    return e.v ? Math.min(e.dur, e.v.currentTime) : 0;
+  }
+  function subHeard() {  // 今までに話した文字数
+    const ctx = audioCtx;
+    const now = ctx ? ctx.currentTime - (ctx.outputLatency || 0) - (ctx.baseLatency || 0) : 0;
+    let spoken = 0, total = 0, chars = 0;
+    for (const e of SUB.segs) {
+      spoken += subSpoken(e, now);
+      if (e.dur) { total += e.dur; chars += e.text.length; }
+    }
+    if (!total || !spoken) return SUB.shown;
+    return Math.max(SUB.shown, Math.min(SUB.text.length, Math.round(spoken * chars / total)));
+  }
+  function subTick() {
+    const n = subHeard();
+    if (n === SUB.shown && subtitle.innerText) return;
+    SUB.shown = n;
+    subtitle.innerText = SUB.text.slice(0, n);
+  }
+  function subFinish() {  // 話し終えた: 残りを全部出す
+    clearInterval(SUB.timer);
+    SUB.timer = null;
+    if (!SUB.show) return;
+    SUB.shown = SUB.text.length;
+    subtitle.innerText = SUB.text;
+    SUB.show = false;
+  }
+
+  function enqueueSegment(url, sub) {
+    segQueue.push({ url, sub });
     if (!currentTalk) playNextSegment();
   }
 
   async function playNextSegment() {
-    const url = segQueue.shift();
+    const { url, sub } = segQueue.shift();
     const prev = currentTalk;
     const v = talkVideos[flip];
     flip ^= 1;
     if (v.src.startsWith("blob:")) URL.revokeObjectURL(v.src);
     v.src = url;
     currentTalk = v;
+    if (currentSub) currentSub.ended = true;
+    currentSub = sub || null;
+    if (sub) sub.v = v;
     try {
       await v.play();
     } catch (err) {
@@ -743,6 +819,8 @@
 
   function finishTalk() {
     currentTalk = null;
+    currentSub = null;
+    subFinish();
     // 感情の顔のまま 1.2 秒置いてから、1.5 秒かけて通常の顔へ戻す
     if (replyEmotion !== "normal" && emoIdleVideos[replyEmotion]) {
       showEmotionIdle(replyEmotion);
@@ -782,9 +860,11 @@
     return bytes;
   }
 
-  function enqueueVoicedSegment(videoB64, audioB64) {
+  let schedSources = [];    // 予約した声（さえぎられたら止める）
+  function enqueueVoicedSegment(videoB64, audioB64, sub) {
     schedMode = true;
     schedPending++;
+    const gen = turnGen;
     const url = base64ToBlobUrl(videoB64, "video/mp4");
     const audioBytes = b64ToBytes(audioB64 || videoB64);  // 声がない区間（今までの方式で作った）は動画の音を使う
     // 届いた順に予約する（デコードの終わる順がずれても順番を守る）
@@ -796,12 +876,15 @@
       } catch (err) {
         console.error("声のデコードに失敗", err);
       }
+      if (gen !== turnGen) { schedPending--; URL.revokeObjectURL(url); return; }  // デコードの間にさえぎられた返事は流さない
       const t = Math.max(ctx.currentTime + SCHED_LEAD, schedEnd);
       const dur = buf ? buf.duration : 0.5;
+      if (sub) { sub.t = t; sub.dur = dur; }
       if (buf) {
         const src = ctx.createBufferSource();
         src.buffer = buf;
         src.connect(ctx.destination);
+        schedSources.push(src);
         src.start(t);
       }
       schedEnd = t + dur;
@@ -872,8 +955,50 @@
     schedMode = false;
     schedItems = [];
     schedEnd = 0;
+    schedSources = [];
     talkVideos.forEach(v => { v.muted = false; });
     finishTalk();
+  }
+
+  // ====================================================
+  // さえぎる（2026-12-15）: 声で話すの途中で本人が話し始めたら、アバターをすぐ止める（Gemini Live と同じ）。
+  // サーバーには実際に話したところまでを知らせてから受け取りを切る（会話の記録を話した分だけにし、続きを作るのをやめさせる）
+  // ====================================================
+  let turnGen = 0;          // さえぎるたびに増やす（古い返事の続きが届いても捨てる）
+  let turnAbort = null;     // 今の返事の受け取り（fetch）を切るためのもの
+  let turnKey = "";         // 今の返事の名札（サーバーと同じ）
+  let turnProgress = null;  // 考え中… の表示を進めるタイマー
+  function cutTalk() {
+    if (!talkBusy()) return;
+    const heard = SUB.show ? SUB.text.slice(0, subHeard()) : "";
+    const key = turnKey, ctl = turnAbort;
+    turnGen++;
+    turnBusy = false;
+    streamDone = true;
+    clearInterval(turnProgress);
+    schedSources.forEach(s => { try { s.stop(); } catch (e) {} });
+    schedSources = [];
+    segQueue.forEach(q => URL.revokeObjectURL(q.url));
+    segQueue = [];
+    talkVideos.forEach(v => v.pause());
+    if (SUB.show) { SUB.text = heard ? heard + "…" : ""; SUB.shown = SUB.text.length; }
+    if (schedMode) endScheduled(); else finishTalk();
+    const told = key ? fetch("/api/turn_cut", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ turn_key: key, heard })
+    }).catch(() => {}) : Promise.resolve();
+    told.finally(() => { if (ctl) ctl.abort(); });
+  }
+  // 本人の声か（スピーカーから出たアバター自身の声を拾ったのではないか）。
+  // 2文字より短いものは数えない。聞こえた言葉の 6割以上が今の返事の文と同じ並び（2文字ずつ）なら、アバター自身の声とみなす
+  function isUserSpeech(t) {
+    const s = (t || "").replace(/[\s、。！？!?,.・…ー]/g, "");
+    if (s.length < 2) return false;
+    const reply = SUB.text.replace(/[\s、。！？!?,.・…ー]/g, "");
+    if (!reply) return true;
+    let same = 0;
+    for (let i = 0; i < s.length - 1; i++) if (reply.includes(s.slice(i, i + 2))) same++;
+    return same / (s.length - 1) < 0.6;
   }
 
   talkVideos.forEach(v => v.addEventListener("ended", () => {
@@ -938,7 +1063,13 @@
 
     // 進行状況をリアルタイムに更新して待機ストレスを軽減
     const startTime = Date.now();
-    const progressInterval = setInterval(() => {
+    const gen = ++turnGen;
+    const ctl = new AbortController();
+    turnAbort = ctl;
+    turnKey = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const myKey = turnKey;
+    subStart(!opts.keepSubtitle);
+    const progressInterval = turnProgress = setInterval(() => {
       const elapsed = (Date.now() - startTime) / 1000;
       if (elapsed > 2.5) {
         statusText.innerText = "🎬 動画を準備中...";
@@ -963,6 +1094,7 @@
 
     // サーバーから届いた1行（NDJSON）を処理
     const handleEvent = (ev) => {
+      if (gen !== turnGen) return;  // さえぎられた返事の続き
       if (ev.type === "segment") {
         if (ev.index === 0) {
           clearInterval(progressInterval);
@@ -970,11 +1102,12 @@
           replyEmotion = ev.emotion || "normal";
         }
         replyText += ev.text;
-        if (!opts.keepSubtitle) subtitle.innerText = replyText;
+        // 字幕は届いた時点では出さず、声が流れるのに合わせて出す（subTick）
+        const sub = subAdd(ev.text);
         if (ev.audio || schedMode) {
-          enqueueVoicedSegment(ev.video, ev.audio);
+          enqueueVoicedSegment(ev.video, ev.audio, sub);
         } else {
-          enqueueSegment(base64ToBlobUrl(ev.video, "video/mp4"));
+          enqueueSegment(base64ToBlobUrl(ev.video, "video/mp4"), sub);
         }
       } else if (ev.type === "error") {
         throw new Error(ev.detail || "エラーが発生しました");
@@ -985,8 +1118,9 @@
       const response = await fetch("/chat_stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...body, ...idleClock(),
-                               speaker_id: document.getElementById("speakerSelect").value || "guest" })
+        body: JSON.stringify({ ...body, ...idleClock(), turn_key: myKey,
+                               speaker_id: document.getElementById("speakerSelect").value || "guest" }),
+        signal: ctl.signal
       });
 
       if (!response.ok) {
@@ -1010,11 +1144,13 @@
         }
       }
     } catch (err) {
+      if (gen !== turnGen) return;  // さえぎって受け取りを切った（エラーではない）
       console.error(err);
       if (opts.quiet) notice(`⚠️ 声で話せませんでした（${err.message}）`); else alert(`エラー: ${err.message}`);
     } finally {
-      turnBusy = false;
       clearInterval(progressInterval);
+      if (gen !== turnGen) return;  // さえぎられた返事: 片付けは cutTalk が済ませた（次の返事の状態を変えない）
+      turnBusy = false;
       streamDone = true;
       // すでに全区間を再生し終えている（または1つも届かなかった）場合はここで待機に戻す
       if (schedMode) {
@@ -1559,7 +1695,8 @@
   // ====================================================
   // 声で話す（2026-12-15）: マイクを入れたまま、話す → 返事を聞く → また話す。終わる でホームの入力箱に戻る
   // ====================================================
-  const VM = { on: false, muted: false };
+  // barge = この聞き取りが本人の声だとまだ決まっていない（アバターが話している間は、本人と分かったら止める）
+  const VM = { on: false, muted: false, barge: false };
   function startVoice() {
     if (!recognition) { notice("このブラウザでは声で話せません（Chrome か Edge で開いてください）", 6000); return; }
     ensureAudioCtx();
@@ -1569,13 +1706,12 @@
     voiceListen();
   }
   function voiceListen() {
-    if (!VM.on || VM.muted) return;
-    waitIdle().then(() => {
-      if (!VM.on || VM.muted || isListening || turnBusy) return;
-      textInput.value = "";
-      document.getElementById("voiceText").innerText = "";
-      try { recognition.start(); } catch (e) {}
-    });
+    // アバターが考えている・話している間も聞く（2026-12-15 割り込み。前は話し終わるまで待っていた）
+    if (!VM.on || VM.muted || isListening) return;
+    VM.barge = true;
+    textInput.value = "";
+    document.getElementById("voiceText").innerText = "";
+    try { recognition.start(); } catch (e) {}  // 始まりかけのときは二重に始めない
   }
   function endVoice() {
     VM.on = false;

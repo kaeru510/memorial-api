@@ -642,6 +642,57 @@ class ChatStreamRequest(BaseModel):
     # chat = いつもの会話、greet = 開いたときにアバターからあいさつ、say = 決まった文（インタビューの質問）をそのまま読む。
     # greet と say は会話の記録に残さない（2026-12-13 企画書: 開くと話しかける・インタビューはアバターが声で質問する）
     mode: str = "chat"
+    turn_key: str = ""  # この返事の名札（画面が付ける）。さえぎられたら /api/turn_cut がこの名札で知らせる
+
+# ====================================================
+# さえぎり（2026-12-15）: 声で話すの途中で本人が話し始めたら、画面がアバターを止め、実際に話したところまでを知らせる。
+# サーバーは続きを作るのをやめ、会話の記録の返事を話した分だけにする（Live が次に聞く会話の流れも同じになる）
+# ====================================================
+TURNS = {}  # turn_key -> {"cut": None か 話した文字, "logged": None か (person_id, 発言, 感情), "conds": [], "t": 時刻}
+TURNS_LOCK = threading.Lock()
+
+def turn_open(key):
+    if not key:
+        return None
+    now = time.time()
+    with TURNS_LOCK:
+        for k in [k for k, v in TURNS.items() if now - v["t"] > 600]:
+            TURNS.pop(k, None)
+        turn = TURNS[key] = {"cut": None, "logged": None, "conds": [], "t": now}
+    return turn
+
+def turn_is_cut(turn):
+    return bool(turn) and turn["cut"] is not None
+
+def log_reply(turn, person_id, user_text, emotion, full_text):
+    """会話の記録に残す。さえぎられていたら話したところまで。あとから さえぎり が届いたら turn_cut が書き換える"""
+    with TURNS_LOCK:
+        text = turn["cut"] + "…" if turn_is_cut(turn) else full_text
+        if turn is not None:
+            turn["logged"] = (person_id, user_text, emotion)
+    brain.log_turn(person_id, user_text, f"[{emotion or 'normal'}] {text}")
+
+class TurnCutRequest(BaseModel):
+    turn_key: str
+    heard: str = ""  # 実際に話したところまでの文字
+
+@app.post("/api/turn_cut")
+def turn_cut(req: TurnCutRequest):
+    with TURNS_LOCK:
+        turn = TURNS.get(req.turn_key)
+        if not turn or turn["cut"] is not None:
+            return {"ok": False}
+        turn["cut"] = req.heard
+        logged, conds = turn["logged"], list(turn["conds"])
+    for cond in conds:  # 次の区間を待っているところを起こす
+        with cond:
+            cond.notify_all()
+    if logged:  # 返事を全部送り終えてから（画面ではまだ話している途中で）さえぎられた
+        person_id, user_text, emotion = logged
+        brain.replace_last_reply(person_id, user_text, f"[{emotion or 'normal'}] {req.heard}…")
+        _chat_sessions.pop(person_id, None)
+    print(f"✋ さえぎられた（話したのは {len(req.heard)} 文字）: {req.heard}")
+    return {"ok": True}
 
 def clock_frame(clock, play_at):
     """再生を始める見込みの時刻に、画面の待機がいる位置（コマ）。
@@ -876,8 +927,9 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
             return render_segment_remote(index, text, clock, emotion), None
         raise
 
-def live_vc_stream(req, person_id, t_send):
-    """Gemini 4 Live の返事を、かたまりごとに 声変換→口パク して NDJSON で返す（chat_stream の live_vc 版）"""
+def live_vc_stream(req, person_id, t_send, turn=None):
+    """Gemini 4 Live の返事を、かたまりごとに 声変換→口パク して NDJSON で返す（chat_stream の live_vc 版）。
+    turn（さえぎりの名札）がさえぎられたら、新しいかたまりを GPU に頼むのをやめ、まだ始まっていない仕事は取り消す"""
     total_start = time.time()
     clock = {"t_send": t_send, "idle_time": req.idle_time, "idle_n": req.idle_n, "idle_mode": req.idle_mode, "prev_end": 0.0, "turn_id": secrets.token_hex(6)}
     # あいさつは会えたうれしさの顔で（依頼の文から判定すると normal になった）
@@ -887,12 +939,20 @@ def live_vc_stream(req, person_id, t_send):
     message = greet_message(person_id) if req.mode == "greet" else req.message
     state = {"emotion": None, "jobs": [], "reply_text": "", "info": {}, "error": None, "done": False}
     cond = threading.Condition()
+    if turn is not None:
+        with TURNS_LOCK:
+            turn["conds"].append(cond)
 
     def produce():
         """Live の声を受け取り、かたまりができるたびに 声変換→口パク を依頼する（送る側とは別スレッド）"""
         try:
             history = [(r, EMOTION_TAG.sub("", t)) for r, t in brain.recent_history(person_id)]  # 感情タグは読ませない
             for kind, a, b in live.reply(sysinst, history, message):
+                if turn_is_cut(turn):
+                    with cond:
+                        for job in state["jobs"]:
+                            job[2].cancel()  # まだ GPU に渡していない仕事は取り消す
+                    break
                 if kind == "error":
                     raise RuntimeError(a)
                 if kind == "done":
@@ -925,21 +985,25 @@ def live_vc_stream(req, person_id, t_send):
         # できた区間から順に送る（次のかたまりが区切られるのを待たない）
         while True:
             with cond:
-                cond.wait_for(lambda: sent < len(state["jobs"]) or state["done"])
-                if sent >= len(state["jobs"]):
+                cond.wait_for(lambda: sent < len(state["jobs"]) or state["done"] or turn_is_cut(turn))
+                if sent >= len(state["jobs"]) or turn_is_cut(turn):
                     break
                 job = state["jobs"][sent]
             yield sent, job
             sent += 1
-        if state["error"]:
+        if turn_is_cut(turn):
+            with cond:
+                for job in state["jobs"]:
+                    job[2].cancel()  # まだ GPU に渡していない仕事は取り消す
+        elif state["error"]:
             raise state["error"]
     finally:
         emotion, reply_text, info = state["emotion"], state["reply_text"], state["info"]
         if info:
             print(f"📡 Live: 接続 {info.get('connect_sec')}秒（予備の接続 {'使用' if info.get('spare_used') else 'なし'}）, "
                   f"最初の声 {info.get('first_audio_sec')}秒")
-        if reply_text and req.mode == "chat":
-            brain.log_turn(person_id, req.message, f"[{emotion or 'normal'}] {reply_text}")
+        if (reply_text or turn_is_cut(turn)) and req.mode == "chat":
+            log_reply(turn, person_id, req.message, emotion, reply_text)
             threading.Thread(target=brain.maybe_update_memory, args=(gemini_client, GEMINI_MODEL, person_id),
                              daemon=True).start()
 
@@ -990,9 +1054,19 @@ def chat_stream(req: ChatStreamRequest):
             print(f"👤 ユーザー発言: {req.message}（Live → 学習した声）")
             print("=" * 50)
             person_id = req.speaker_id if req.speaker_id in brain.list_people() else brain.GUEST_ID
+            turn = turn_open(req.turn_key)
             try:
-                for i, (emotion, text, video_future, dur, timing) in live_vc_stream(req, person_id, t_send):
-                    mp4, audio_b64 = video_future.result()
+                for i, (emotion, text, video_future, dur, timing) in live_vc_stream(req, person_id, t_send, turn):
+                    if turn_is_cut(turn):
+                        break
+                    try:
+                        mp4, audio_b64 = video_future.result()
+                    except BaseException:
+                        if turn_is_cut(turn):  # さえぎられて取り消した仕事
+                            break
+                        raise
+                    if turn_is_cut(turn):
+                        break
                     timing["yield"] = round(time.time() - t_send, 3)
                     print(f"📤 [区間{i + 1} 送信] ({time.time() - total_start:.2f}秒)")
                     ev = {"type": "segment", "index": i, "emotion": emotion, "text": text, "duration": dur,
@@ -1001,7 +1075,10 @@ def chat_stream(req: ChatStreamRequest):
                         ev["audio"] = audio_b64  # 声は動画と別に、ブラウザですき間なく続けて流す
                     ev["timing"] = timing
                     yield json.dumps(ev) + "\n"
-                yield json.dumps({"type": "done"}) + "\n"
+                if turn_is_cut(turn):
+                    print("✋ さえぎられたので続きを送らない")
+                else:
+                    yield json.dumps({"type": "done"}) + "\n"
             except Exception as e:
                 traceback.print_exc()
                 yield json.dumps({"type": "error", "detail": f"{type(e).__name__}: {e}"}, ensure_ascii=False) + "\n"
@@ -1019,6 +1096,8 @@ def chat_stream(req: ChatStreamRequest):
         jobs = []
         reply_emotion = None  # 1回の返事は1つの感情で統一（声と顔が途中で変わると分かりにくい）
         person_id = req.speaker_id if req.speaker_id in brain.list_people() else brain.GUEST_ID
+        turn = turn_open(req.turn_key)
+        finished = False
         try:
             if req.mode == "say":
                 segs = say_segments(req.message)
@@ -1041,6 +1120,10 @@ def chat_stream(req: ChatStreamRequest):
                 jobs.append((emotion, seg, video_future))
 
             for i, (emotion, seg, video_future) in enumerate(jobs):
+                if turn_is_cut(turn):
+                    for _, _, f in jobs:
+                        f.cancel()  # まだ始まっていない仕事は取り消す
+                    break
                 mp4 = video_future.result()
                 print(f"📤 [区間{i + 1} 送信] ({time.time() - total_start:.2f}秒)")
                 yield json.dumps({
@@ -1050,16 +1133,22 @@ def chat_stream(req: ChatStreamRequest):
                     "text": seg,
                     "video": base64.b64encode(mp4).decode("ascii"),
                 }) + "\n"
-            yield json.dumps({"type": "done"}) + "\n"
-            # 会話を保存し、数往復ごとに「相手について覚えていること」を更新（返事は待たせない）
-            reply_text = "".join(seg for _, seg, _ in jobs)
-            if req.mode == "chat":
-                brain.log_turn(person_id, req.message, f"[{reply_emotion or 'normal'}] {reply_text}")
-                threading.Thread(target=brain.maybe_update_memory, args=(gemini_client, GEMINI_MODEL, person_id),
-                                 daemon=True).start()
+            if not turn_is_cut(turn):
+                yield json.dumps({"type": "done"}) + "\n"
+            finished = True
         except Exception as e:
             traceback.print_exc()
             yield json.dumps({"type": "error", "detail": f"{type(e).__name__}: {e}"}, ensure_ascii=False) + "\n"
+        finally:
+            # 会話を保存し、数往復ごとに「相手について覚えていること」を更新（返事は待たせない）。
+            # さえぎられたときは話したところまで（受け取りが切れて途中で終わったときも残す）
+            reply_text = "".join(seg for _, seg, _ in jobs)
+            if req.mode == "chat" and jobs and (finished or turn_is_cut(turn)):
+                log_reply(turn, person_id, req.message, reply_emotion, reply_text)
+                if turn_is_cut(turn):
+                    _chat_sessions.pop(person_id, None)  # Gemini の会話にも全文が残っているので、記録から作り直させる
+                threading.Thread(target=brain.maybe_update_memory, args=(gemini_client, GEMINI_MODEL, person_id),
+                                 daemon=True).start()
         print(f"🏁 【全体の合計時間】: {time.time() - total_start:.2f}秒\n")
 
     return StreamingResponse(event_stream(), media_type="application/x-ndjson")
