@@ -742,6 +742,7 @@ def poll_colab_tts():
     global colab_tts_ready, colab_turn_support, colab_vc_ready, colab_vc_model_id
     last_detail, last_vc = None, None
     uploaded_to = None  # 学習した声のモデルを送った Colab の URL（起動し直したら送り直す）
+    preloaded_to = None  # 一覧のモデルの声を先に送り始めた Colab の URL
     import colab_launch
     while True:
         vc = {}
@@ -777,6 +778,9 @@ def poll_colab_tts():
             if url and (waiting or other) and uploaded_to != url:
                 threading.Thread(target=upload_vc_model, args=(url,), daemon=True).start()
                 uploaded_to = url
+            if url and colab_vc_ready and preloaded_to != url:  # 今の声が使えるようになってから、ほかのモデルの声を先に送る
+                preloaded_to = url
+                start_preload(url, delay=60)
         time.sleep(15)
 
 def upload_vc_model(url):
@@ -793,6 +797,16 @@ def upload_vc_model(url):
     if not (os.path.exists(VC_MODEL_PATH) and os.path.exists(VC_REF_PATH)):
         print(f"⚠️ 学習した声のモデルが見つかりません: {VC_MODEL_PATH}")
         return
+    # GPU の置き場にもう同じ声があれば、送り直さずに入れ替えてもらう（338MB を送ると約2分。2026-12-15）
+    vid = local_vc_id()
+    if vid:
+        try:
+            r = requests.post(f"{url}/api/vc/use", data={"id": vid}, headers=TUNNEL_HEADERS, timeout=60)
+            if r.ok:
+                print(f"🎙️ GPU の置き場の声に入れ替えてもらいました（送り直さない）: {vid}")
+                return True
+        except Exception as e:
+            print(f"ℹ️ GPU の置き場を使えませんでした（送ります）: {e}")
     try:
         t = time.time()
         with open(VC_MODEL_PATH, "rb") as m, open(VC_REF_PATH, "rb") as r:
@@ -804,8 +818,51 @@ def upload_vc_model(url):
         global colab_vc_model_id
         colab_vc_model_id = local_vc_id()  # 送り終えたらすぐ使う（見回りの15秒を待たない）
         print(f"📤 学習した声のモデルを Colab に送りました（{time.time() - t:.0f}秒）")
+        return True
     except Exception as e:
         print(f"⚠️ 学習した声のモデルの送信に失敗: {e}")
+        return False
+
+
+_preload_lock = threading.Lock()
+
+def start_preload(url=None, delay=0):
+    def work():
+        time.sleep(delay)
+        with _preload_lock:  # 1つずつ（大きなファイルを同時に送らない）
+            preload_voices(url or fetch_latest_colab_url())
+    if url or colab_vc_ready:
+        threading.Thread(target=work, daemon=True).start()
+
+
+def preload_voices(url):
+    """GPU とつながったら、一覧のモデルの声のうち GPU の置き場にないものを裏で1つずつ送っておく（今の声は替えない）。
+    置き場のない古い Colab（GitHub から新しいコードを取る前）には送らない（今の声を替えてしまうため）"""
+    try:
+        r = requests.get(f"{url}/api/vc/stored", headers=TUNNEL_HEADERS, timeout=30)
+        if not r.ok:
+            return
+        have = set(r.json().get("ids") or [])
+        for m in models.list_models():
+            vdir = os.path.join(models.CFG["root"], m["id"], "voice")
+            try:
+                vid = json.load(open(os.path.join(vdir, "settings.json"), encoding="utf-8")).get("id")
+            except Exception:
+                continue
+            if not vid or vid in have or not os.path.exists(os.path.join(vdir, "model.pth")):
+                continue
+            if fetch_latest_colab_url() != url:
+                return  # GPU が替わった
+            t = time.time()
+            with open(os.path.join(vdir, "model.pth"), "rb") as mf, open(os.path.join(vdir, "ref.wav"), "rb") as rf:
+                files = {"model": ("model.pth", mf), "ref": ("ref.wav", rf),
+                         "settings": ("settings.json", open(os.path.join(vdir, "settings.json"), "rb").read(), "application/json")}
+                res = requests.post(f"{url}/api/vc/upload", files=files, data={"store_only": "1"}, headers=TUNNEL_HEADERS, timeout=900)
+            res.raise_for_status()
+            have.add(vid)
+            print(f"📦 {m['name']} の声を GPU の置き場に先に送りました（{time.time() - t:.0f}秒）")
+    except Exception as e:
+        print(f"ℹ️ 声を先に送るのをやめました: {e}")
 
 threading.Thread(target=poll_colab_tts, daemon=True).start()
 
@@ -1942,5 +1999,6 @@ models.init(base_dir=BASE_DIR, learn_active=lambda: learn.state().get("active"),
             push_face=avatar_pack.push_copy, upload_voice=upload_vc_model, colab_url=fetch_latest_colab_url,
             face_img=FACE_IMG_PATH, mannequin_img=os.path.join(MANNEQUIN_DIR, "mannequin.jpg"), static_dir=STATIC_DIR,
             sync_idle=lambda: sync_idle_video(),
-            voice_on_gpu=lambda: colab_vc_ready and colab_vc_model_id == local_vc_id() and os.path.exists(VC_MODEL_PATH))
+            voice_on_gpu=lambda: colab_vc_ready and colab_vc_model_id == local_vc_id() and os.path.exists(VC_MODEL_PATH),
+            preload=lambda: start_preload())
 app.include_router(models.router)

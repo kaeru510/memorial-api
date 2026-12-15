@@ -261,6 +261,8 @@ def after_learn_save(mode, name=""):
             mid = _new_id()
             save_active(mid, name.strip() or "新しいアバター")
             _set_current(mid)
+            if CFG.get("preload"):
+                CFG["preload"]()  # 新しいモデルの声も GPU の置き場へ
             return mid
         save_active(name=name.strip() or None)
         return current_id()
@@ -401,4 +403,6 @@ def api_import_confirm(req: ImportConfirm):
         except OSError:
             pass
     print(f"📥 モデルを一覧に足しました: {req.name}（{mid}）", flush=True)
+    if CFG.get("preload"):
+        CFG["preload"]()  # 読み出したモデルの声を GPU の置き場へ先に送っておく
     return {**_view(), "added": mid}

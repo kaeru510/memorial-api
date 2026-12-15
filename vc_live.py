@@ -9,6 +9,9 @@ vc_service.py を別プロセス（127.0.0.1:7870）で動かし、ここから�
 
   GET  /api/vc/status
   POST /api/vc/upload               model=学習したモデル(.pth), ref=見本の声(wav), settings=変換のしかた(json, なくてもよい)
+                                    store_only=1 なら置き場に残すだけ（今の声は替えない。手元が先に送っておく）
+  GET  /api/vc/stored               置き場にある声の名札（settings.json の id）
+  POST /api/vc/use                  id=名札 → 置き場の声に入れ替える（送り直さない。2026-12-15 モデルの切り替えを速く）
   POST /api/generate_from_audio_vc  audio=Live の声のかたまり(wav) → 変換 → 口パク動画(mp4)
 
 口パクは変換前の Live の声で作り、声の変換と同時に進めて、最後に変換した声と合わせる（2026-12-10 山田さんの案）。
@@ -33,6 +36,7 @@ REF = f"{VC_DIR}/ref.wav"
 SETTINGS = f"{VC_DIR}/settings.json"
 FILES = [("model.pth", MODEL), ("ref.wav", REF), ("settings.json", SETTINGS)]
 DRIVE_VC = "/content/drive/MyDrive/lipsync_avatar/voice/seedvc_live"
+STORE = "/content/vc_store"  # 受け取った声を名札ごとに残す置き場（モデルを切り替えたときに送り直さない。2026-12-15）
 PORT = 7870
 URL = f"http://127.0.0.1:{PORT}"
 LOG = "/content/vc_service.log"
@@ -110,6 +114,29 @@ def _start_service():
                 pass
             time.sleep(2)
         _step(f"変換サービスが起動しませんでした（ログ: {LOG}）")
+
+
+def _store_dir(vid):
+    vid = "".join(c for c in str(vid or "") if c.isalnum() or c in "-_.")
+    return os.path.join(STORE, vid) if vid and vid not in (".", "..") else None
+
+
+def stored_ids():
+    if not os.path.isdir(STORE):
+        return []
+    return sorted(n for n in os.listdir(STORE) if os.path.exists(os.path.join(STORE, n, "model.pth")))
+
+
+def _put_active(src_dir):
+    """置き場の声を、今使う声の場所に写す（同じ Colab の中なので数秒）"""
+    os.makedirs(VC_DIR, exist_ok=True)
+    for name, dest in FILES:
+        src = os.path.join(src_dir, name)
+        if os.path.exists(src):
+            shutil.copy(src, dest + ".tmp")
+            os.replace(dest + ".tmp", dest)
+        elif os.path.exists(dest):
+            os.remove(dest)
 
 
 def setup_worker():
@@ -278,20 +305,57 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
     def api_vc_status():
         return state
 
-    @api_app.post("/api/vc/upload")
-    def api_vc_upload(model: UploadFile = File(...), ref: UploadFile = File(...), settings: UploadFile = File(None)):
-        if train_state["state"] == "running":  # 学習中に前の声を送られると、学習した声と取り合いになる
+    @api_app.get("/api/vc/stored")
+    def api_vc_stored():
+        return {"ids": stored_ids()}
+
+    @api_app.post("/api/vc/use")
+    def api_vc_use(id: str = Form(...)):
+        if train_state["state"] == "running":
             raise HTTPException(status_code=409, detail="声の学習中です")
-        os.makedirs(VC_DIR, exist_ok=True)
-        for up, dest in [(model, MODEL), (ref, REF)]:
-            with open(dest + ".tmp", "wb") as f:
+        d = _store_dir(id)
+        if not d or not os.path.exists(os.path.join(d, "model.pth")):
+            raise HTTPException(status_code=404, detail="その声は置き場にありません")
+        if state.get("model_id") == id and state.get("ready"):
+            return {"ok": True, "same": True}
+        _put_active(d)
+        threading.Thread(target=_start_service, daemon=True).start()
+        print(f"🎙️ [声変換] 置き場の声に入れ替えました: {id}", flush=True)
+        return {"ok": True}
+
+    @api_app.post("/api/vc/upload")
+    def api_vc_upload(model: UploadFile = File(...), ref: UploadFile = File(...), settings: UploadFile = File(None),
+                      store_only: int = Form(0)):
+        if train_state["state"] == "running" and not store_only:  # 学習中に前の声を送られると、学習した声と取り合いになる
+            raise HTTPException(status_code=409, detail="声の学習中です")
+        # まず受け取ったものを一時フォルダに置き、名札があれば置き場に残す
+        tmp = f"/content/vc_in_{time.time_ns()}"
+        os.makedirs(tmp)
+        for up, name in [(model, "model.pth"), (ref, "ref.wav")] + ([(settings, "settings.json")] if settings is not None else []):
+            with open(os.path.join(tmp, name), "wb") as f:
                 shutil.copyfileobj(up.file, f)
-            os.replace(dest + ".tmp", dest)
-        if settings is not None:
-            with open(SETTINGS, "wb") as f:
-                shutil.copyfileobj(settings.file, f)
-        elif os.path.exists(SETTINGS):
-            os.remove(SETTINGS)  # 設定なし＝今までの小さいモデル
+        vid = None
+        try:
+            vid = json.load(open(os.path.join(tmp, "settings.json"), encoding="utf-8")).get("id") if settings is not None else None
+        except Exception:
+            pass
+        d = _store_dir(vid)
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
+            os.makedirs(STORE, exist_ok=True)
+            os.replace(tmp, d)
+            src = d
+        else:
+            src = tmp
+        if store_only:
+            if src == tmp:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise HTTPException(status_code=400, detail="名札（settings.json の id）のない声は置き場に残せません")
+            print(f"🎙️ [声変換] 声を置き場に残しました: {vid}", flush=True)
+            return {"ok": True, "stored": vid}
+        _put_active(src)
+        if src == tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
         if os.path.exists("/content/drive/MyDrive"):
             try:
                 os.makedirs(DRIVE_VC, exist_ok=True)
