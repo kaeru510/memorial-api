@@ -370,11 +370,12 @@ def add_memory_material(client, model, name, mime, content, note="", pid=""):
         raise ValueError("見せてもらったものから、覚えておけることが見つかりませんでした。説明を付けてください")
     now = time.strftime("%Y-%m-%d %H:%M")
     if person:
-        people = list_people()
-        people[pid]["facts"] = (people[pid].get("facts", []) + [f"{now[:10]} {f}" for f in facts])[-MAX_FACTS:]
         with _lock:
-            _write(PEOPLE_PATH, people)
-            _bump()
+            people = list_people()
+            if pid in people:
+                people[pid]["facts"] = (people[pid].get("facts", []) + [f"{now[:10]} {f}" for f in facts])[-MAX_FACTS:]
+                _write(PEOPLE_PATH, people)
+                _bump()
     else:
         mem = shared_memory() + [{"who": who, "text": f, "source": name, "time": now} for f in facts]
         with _lock:
@@ -510,15 +511,17 @@ def list_people():
     return _read(PEOPLE_PATH, {})
 
 
+# people.json を書き換えるところは、読むところから _lock の中で（顔・声・記憶を別々のスレッドが足すので、
+# 読んでから書くまでの間にほかの書き換えが入ると、その分が消える。2026-12-16）
 def upsert_person(person):
-    people = list_people()
-    pid = person.get("id") or _uuid.uuid4().hex[:8]
-    cur = people.get(pid, {"facts": [], "summary": "", "turns_since_update": 0})
-    for key in ("name", "relation", "call_name", "notes"):
-        if key in person:
-            cur[key] = (person.get(key) or "").strip()
-    people[pid] = cur
     with _lock:
+        people = list_people()
+        pid = person.get("id") or _uuid.uuid4().hex[:8]
+        cur = people.get(pid, {"facts": [], "summary": "", "turns_since_update": 0})
+        for key in ("name", "relation", "call_name", "notes"):
+            if key in person:
+                cur[key] = (person.get(key) or "").strip()
+        people[pid] = cur
         _write(PEOPLE_PATH, people)
         _bump()
     return pid, cur
@@ -560,18 +563,18 @@ def find_person_by_name(name):
 
 
 def delete_person(pid):
-    people = list_people()
-    people.pop(pid, None)
     with _lock:
+        people = list_people()
+        people.pop(pid, None)
         _write(PEOPLE_PATH, people)
         _bump()
 
 
 def reset_memory(pid):
-    people = list_people()
-    if pid in people:
-        people[pid].update(facts=[], summary="", turns_since_update=0)
-        with _lock:
+    with _lock:
+        people = list_people()
+        if pid in people:
+            people[pid].update(facts=[], summary="", turns_since_update=0)
             _write(PEOPLE_PATH, people)
     path = os.path.join(LOG_DIR, f"{pid}.jsonl")
     if os.path.exists(path):
@@ -664,15 +667,15 @@ def replace_last_reply(pid, user_text, model_text):
 
 def maybe_update_memory(client, model, pid):
     """数往復ごとに、その相手について分かったことと要約を更新（会話を止めないよう別スレッドで呼ぶ）"""
-    people = list_people()
-    person = people.get(pid)
-    if not person:
-        return
-    person["turns_since_update"] = person.get("turns_since_update", 0) + 1
-    if person["turns_since_update"] < MEMORY_UPDATE_EVERY:
-        with _lock:
+    with _lock:
+        people = list_people()
+        person = people.get(pid)
+        if not person:
+            return
+        person["turns_since_update"] = person.get("turns_since_update", 0) + 1
+        if person["turns_since_update"] < MEMORY_UPDATE_EVERY:
             _write(PEOPLE_PATH, people)
-        return
+            return
     convo = "\n".join(f"{'相手' if r == 'user' else 'あなた'}: {t}" for r, t in recent_history(pid, MEMORY_UPDATE_EVERY * 2 + 4))
     instruction = (
         f"あなたは会話の記録係です。相手は {person.get('name', '')}（{person.get('relation', '')}）です。\n"
@@ -693,15 +696,16 @@ def maybe_update_memory(client, model, pid):
                                                response_mime_type="application/json"))
         text = re.sub(r"^```(json)?|```$", "", (res.text or "").strip()).strip()
         data = json.loads(text)
-        people = list_people()  # 更新中に変わっている可能性があるので読み直す
-        if pid in people:
+        with _lock:
+            people = list_people()  # 更新中に変わっている可能性があるので読み直す
+            if pid not in people:
+                return
             people[pid]["facts"] = [str(x).strip() for x in data.get("facts", []) if str(x).strip()][:MAX_FACTS]
             people[pid]["summary"] = str(data.get("summary", "")).strip()
             people[pid]["turns_since_update"] = 0
             people[pid]["memory_updated"] = time.strftime("%Y-%m-%d %H:%M")
-            with _lock:
-                _write(PEOPLE_PATH, people)
-                _bump()
-            print(f"🧠 記憶を更新しました [{people[pid].get('name')}]: {len(people[pid]['facts'])}件")
+            _write(PEOPLE_PATH, people)
+            _bump()
+        print(f"🧠 記憶を更新しました [{people[pid].get('name')}]: {len(people[pid]['facts'])}件")
     except Exception as e:
         print(f"⚠️ 記憶の更新に失敗: {e}")

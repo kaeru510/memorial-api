@@ -1272,7 +1272,8 @@
     await waitIdle();  // あいさつや質問を話している途中なら、話し終わってから送る
     // しばらく話していなかったら、誰が話しかけたか見る。声で話すでは、1言ごとに声でも聞き分ける
     const [look_id, heard] = await Promise.all([eyeForChat(), earForChat(audio)]);
-    if (heard && heard.pid && !eyeSawAlone()) {  // カメラに1人だけ映ってすぐなら顔、それ以外は声で分かった人
+    // カメラに1人だけ映ってすぐなら顔、それ以外は声で分かった人（初めての人に名前を聞いている間は替えない）
+    if (heard && heard.pid && !eyeSawAlone() && EYE.state !== "stranger") {
       const sel = document.getElementById("speakerSelect");
       if (sel.value !== heard.pid) await eyeSelect(heard.pid);
     }
@@ -1294,6 +1295,7 @@
   function eyePrefetch() {  // 話し始め・打ち始めに、要るなら目を開けておく
     if (EYE.pending || EYE.state === "stranger" || Date.now() - EYE.lastTurn < EYE_IDLE_MS || turnBusy) return;
     EYE.before = document.getElementById("speakerSelect").value;
+    EYE.pendingT = Date.now();
     EYE.pending = glance();
   }
   // 耳: 声で話すの1言を、16kHz の wav にしてサーバーで見分ける（録音は残さない）
@@ -1389,10 +1391,14 @@
     // unsure（どちらとも言えない）・none（顔が映っていない）は、選んである人のまま
   }
   async function eyeForChat() {
-    if (EYE.state === "stranger") {  // 初めての人: 名前が分かるまで、同じ目の結果を付けて送る（サーバーが答えから名前を探す）
+    const idle = Date.now() - EYE.lastTurn >= EYE_IDLE_MS;
+    if (EYE.state === "stranger" && !idle) {  // 初めての人: 名前が分かるまで、同じ目の結果を付けて送る（サーバーが答えから名前を探す）
       if (await eyeCheckStranger()) return "";
       return EYE.id;
     }
+    // 名前を言わないまま しばらくたったら、初めての人の扱いはやめて見直す（その間に家族が来ているかもしれない）
+    if (EYE.state === "stranger") EYE.state = "";
+    if (EYE.pending && Date.now() - EYE.pendingT > 60 * 1000) EYE.pending = null;  // 打ちかけてやめた時の古い結果は使わない
     let r, before;
     if (EYE.pending) { r = await EYE.pending; before = EYE.before; EYE.pending = null; }  // 話している間に見ておいた
     else {
@@ -2419,12 +2425,17 @@
   }
   function saveSpeaker(id) {
     try { localStorage.setItem("speakerId", id); } catch (e) {}
-    // 目で見分けた人が違っていた: 最後に見た顔を、選び直した人の顔として覚える
-    if (EYE.id && id !== "guest" && Date.now() - EYE.lastTurn < EYE_IDLE_MS) {
-      fetch(`/api/look/${EYE.id}/assign`, { method: "POST", headers: { "Content-Type": "application/json" },
+    // 目で見分けた人が違っていた: いまカメラに映っている顔を、選び直した人の顔として覚える
+    // （前に見た顔を使うと、あいさつのときにいた別の人の顔を覚えてしまうことがある）
+    if (id === "guest") return;
+    EYE.state = "known"; EYE.solo = null;
+    glance().then(r => {
+      if (!r || r.state === "none" || document.getElementById("speakerSelect").value !== id) return;
+      EYE.id = r.look_id;
+      if (r.pid === id) return;  // もう覚えている
+      fetch(`/api/look/${r.look_id}/assign`, { method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pid: id }) }).catch(() => {});
-      EYE.state = "known";
-    }
+    });
   }
   loadSpeakers();
 

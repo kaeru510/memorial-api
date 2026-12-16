@@ -484,7 +484,7 @@ def _person_brief(pid):
 def api_look(image: UploadFile = File(...)):
     t = time.time()
     r = face_id.look(image.file.read(), brain.list_people())
-    if r["state"] == "known":
+    if r["state"] == "known" and r["score"] >= face_id.LEARN_FROM:
         brain.remember_face(r["pid"], r["feat"])  # 見え方が変わっていれば、その顔も覚える
     look_id = secrets.token_hex(6)
     with LOOKS_LOCK:
