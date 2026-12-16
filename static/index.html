@@ -640,7 +640,10 @@
       if (SI.emoA > 0 || SI.emoT > 0) siBitmap(SI.emo, ia);
     }
     for (const [k, b] of SI.cache) {  // 表示から遠いコマは片付ける（メモリを使いすぎないように）
-      if (Math.abs(+k.split(":")[1] - i) > 12 && b !== SI.shown) { b.close(); SI.cache.delete(k); }
+      // 前に進むループでは最後のコマの次が最初のコマなので、輪になった距離で測る（前は つなぎ目の先のコマを
+      // 用意したそばから片付けて、ループのつなぎ目で一瞬止まって見えた。2026-12-16）
+      const d = Math.abs(+k.split(":")[1] - i), dist = SI.mode === "loop" && n ? Math.min(d, n - d) : d;
+      if (dist > 12 && b !== SI.shown) { b.close(); SI.cache.delete(k); }
     }
     const ctx = idleCanvas.getContext("2d");
     const base = n ? siBitmap("idle", i) : null;
@@ -2253,6 +2256,8 @@
       subtitle.innerText = ""; subtitle.title = "";
       await showReadyFace(d.idle_video_url);  // 新しいモデルの顔（GPU への声と顔は裏で送る）
       setupEmotionIdle(d.emotion_video_urls || {});
+      // 家族はモデルごとに違う。前のモデルで見分けた人・初めての人の扱いを持ち越さず、次に話すときに見直す
+      Object.assign(EYE, { id: "", state: "", lastTurn: 0, pending: null, solo: null });
       loadSpeakers();
       loadProgress();
       return true;
@@ -2417,7 +2422,7 @@
       const people = await (await fetch("/api/people")).json();
       const sel = document.getElementById("speakerSelect");
       sel.innerHTML = '<option value="guest">ゲスト（記憶しない）</option>' +
-        Object.entries(people).map(([id, p]) => `<option value="${id}">${p.name}${p.relation ? "（" + p.relation + "）" : ""}</option>`).join("");
+        Object.entries(people).map(([id, p]) => `<option value="${esc(id)}">${esc(p.name)}${p.relation ? "（" + esc(p.relation) + "）" : ""}</option>`).join("");
       let saved = "guest";
       try { saved = localStorage.getItem("speakerId") || "guest"; } catch (e) {}
       sel.value = people[saved] ? saved : "guest";

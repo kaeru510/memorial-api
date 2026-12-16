@@ -285,7 +285,9 @@ def check_zip(path):
             m = json.loads(z.read("manifest.json"))
         except KeyError:
             raise RuntimeError("アバターのファイルではありません（manifest.json がない）")
-        if m.get("format") != FORMAT:
+        except ValueError:
+            raise RuntimeError("アバターのファイルではありません（manifest.json が読めない）")
+        if not isinstance(m, dict) or m.get("format") != FORMAT or not isinstance(m.get("files"), dict):
             raise RuntimeError("アバターのファイルではありません")
         if m.get("version", 0) > VERSION:
             raise RuntimeError(f"新しい版（{m.get('version')}）のファイルです。アプリを新しくしてください")
@@ -298,10 +300,13 @@ def check_zip(path):
             if not ok:
                 raise RuntimeError(f"知らないファイルが入っています: {arc}")
             h = hashlib.sha256()
-            with z.open(arc) as f:
-                for b in iter(lambda: f.read(1 << 20), b""):
-                    h.update(b)
-            if h.hexdigest() != meta["sha256"]:
+            try:
+                with z.open(arc) as f:
+                    for b in iter(lambda: f.read(1 << 20), b""):
+                        h.update(b)
+            except KeyError:  # 一覧にあるのに ZIP の中にない（途中で切れたファイルなど）
+                raise RuntimeError(f"{arc} がありません（ファイルが途中で切れている恐れがあります）")
+            if not isinstance(meta, dict) or h.hexdigest() != meta.get("sha256"):
                 raise RuntimeError(f"{arc} が壊れています（中身が一覧と合いません）")
         for need in ("face/face.jpg", "face/colab/base_avatar_loop.mp4", "face/colab/base_avatar_cache.npz"):
             if need not in m["files"]:

@@ -120,7 +120,7 @@
 
 <script>
   let questions = [], sections = [], responses = {}, scaleVals = {};
-  const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   function renderMeter(c) {
     const rows = [["全体", c.all], ...sections.map(s => [s.label, c[s.id]])];
@@ -156,7 +156,7 @@
     const names = Object.keys(responses);
     document.getElementById("respondents").innerHTML = names.length
       ? '<span class="status">答えた人:</span>' + names.map(n =>
-          `<button class="ghost" onclick='selectRespondent(${JSON.stringify(n)})'>${esc(n)}${responses[n].relation ? "（" + esc(responses[n].relation) + "）" : ""}の答えを開く</button>`).join("")
+          `<button class="ghost" onclick='selectRespondent(${esc(JSON.stringify(n))})'>${esc(n)}${responses[n].relation ? "（" + esc(responses[n].relation) + "）" : ""}の答えを開く</button>`).join("")
       : '<span class="status">まだ誰も答えていません。</span>';
   }
 
@@ -274,9 +274,9 @@
           ${p.summary ? `<div class="meta" style="margin-top:6px">最近の会話: ${esc(p.summary)}</div>` : ""}
         </details>
         <div class="row">
-          <button class="ghost" onclick='editPerson(${JSON.stringify(id)})'>編集</button>
-          <button class="danger" onclick='resetMemory(${JSON.stringify(id)}, ${JSON.stringify(p.name)})'>記憶を消す</button>
-          <button class="danger" onclick='deletePerson(${JSON.stringify(id)}, ${JSON.stringify(p.name)})'>削除</button>
+          <button class="ghost" onclick='editPerson(${esc(JSON.stringify(id))})'>編集</button>
+          <button class="danger" onclick='resetMemory(${esc(JSON.stringify(id))}, ${esc(JSON.stringify(p.name))})'>記憶を消す</button>
+          <button class="danger" onclick='deletePerson(${esc(JSON.stringify(id))}, ${esc(JSON.stringify(p.name))})'>削除</button>
         </div></div>`;
     }).join("");
     window._people = people;

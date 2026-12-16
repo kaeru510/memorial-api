@@ -184,19 +184,31 @@ LIVE_INSTRUCTION = """
 """
 import live_voice
 live = live_voice.LiveVoice(gemini_client)
-try:  # 変換に付ける直前の声の長さはモデルの設定に合わせる（大きいモデルの G は 2秒。4秒だと変換が話す速さに遅れる）
-    if os.path.exists(VC_SETTINGS_PATH) and "LIVE_CTX" not in os.environ:
-        _ctx = json.load(open(VC_SETTINGS_PATH, encoding="utf-8")).get("ctx_sec")
-        if _ctx is not None:
-            live_voice.CTX_SEC = float(_ctx)
-    # 最初のかたまりの長さもモデルに合わせる。G は変換が 0.6〜0.9秒かかるので、最初を 1.8〜2.2秒にして
-    # 2つ目以降が間に合うだけの余裕を作る（1.5〜2.0 だと6問中3回すき間、2.0〜2.5 はすき間0だが最初の動画が約0.5秒遅い。2026-12-10）
-    if os.path.exists(VC_SETTINGS_PATH) and "LIVE_SEG" not in os.environ:
-        _first = json.load(open(VC_SETTINGS_PATH, encoding="utf-8")).get("first_seg")
-        if _first:
-            live_voice.FIRST_MIN, live_voice.FIRST_MAX = float(_first[0]), float(_first[1])
-except Exception as _e:
-    print(f"⚠️ 声変換の設定を読めませんでした: {_e}")
+# 変換に付ける直前の声の長さと最初のかたまりの長さは、今の声のモデルの設定（settings.json）に合わせる。
+# 大きいモデルの G は直前の声 2秒（4秒だと変換が話す速さに遅れる）、最初のかたまり 1.8〜2.2秒
+# （G は変換が 0.6〜0.9秒かかり、1.5〜2.0 だと6問中3回すき間。2026-12-10）。
+# モデルを切り替える・学習し直す・↶ で戻すと声のモデルが替わるので、返事のたびに読み直す
+# （前は起動したときだけ読んでいて、切り替えたあとも前のモデルの長さのままだった。2026-12-16）
+_LIVE_DEFAULTS = (live_voice.CTX_SEC, live_voice.FIRST_MIN, live_voice.FIRST_MAX)
+_vc_settings_seen = [None]
+
+def apply_vc_settings():
+    try:
+        st = os.stat(VC_SETTINGS_PATH) if os.path.exists(VC_SETTINGS_PATH) else None
+        key = (st.st_mtime, st.st_size) if st else None
+        if key == _vc_settings_seen[0]:
+            return
+        _vc_settings_seen[0] = key
+        cfg = json.load(open(VC_SETTINGS_PATH, encoding="utf-8")) if st else {}
+        if "LIVE_CTX" not in os.environ:
+            live_voice.CTX_SEC = float(cfg["ctx_sec"]) if cfg.get("ctx_sec") is not None else _LIVE_DEFAULTS[0]
+        if "LIVE_SEG" not in os.environ:
+            first = cfg.get("first_seg")
+            live_voice.FIRST_MIN, live_voice.FIRST_MAX = (float(first[0]), float(first[1])) if first else _LIVE_DEFAULTS[1:]
+    except Exception as _e:
+        print(f"⚠️ 声変換の設定を読めませんでした: {_e}")
+
+apply_vc_settings()
 
 def live_system_instruction(person_id):
     return brain.build_system_instruction(LIVE_INSTRUCTION, person_id)
@@ -1278,6 +1290,7 @@ def chat_stream(req: ChatStreamRequest):
         return StreamingResponse(say_vc_stream(req, t_send), media_type="application/x-ndjson")
 
     if use_vc:
+        apply_vc_settings()  # 声のモデルが替わっていれば、区切り方もそのモデルに合わせる
         def live_event_stream():
             total_start = time.time()
             print("\n" + "=" * 50)

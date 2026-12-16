@@ -29,6 +29,7 @@ GUEST_ID = "guest"
 MEMORY_UPDATE_EVERY = 4      # 何往復ごとに記憶を更新するか
 MAX_FACTS = 40
 RECENT_TURNS_IN_HISTORY = 12  # 起動し直したときに会話の流れとして読み込む直近の発言数
+GUEST_HISTORY_SEC = 30 * 60   # ゲストの会話は、この時間内のものだけを流れに使う
 
 _lock = threading.Lock()
 version = {"n": 0}  # 人格・記憶が変わったら増やす（会話セッションを作り直す合図）
@@ -624,6 +625,10 @@ def recent_history(pid, n=RECENT_TURNS_IN_HISTORY):
         return []
     with open(path, encoding="utf-8") as f:
         rows = [json.loads(line) for line in f if line.strip()]
+    if pid == GUEST_ID:
+        # ゲストはだれか分からないので、前に来た別の人との話を次の人に持ち出さないよう、直近の会話だけを流れに使う（2026-12-16）
+        since = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - GUEST_HISTORY_SEC))
+        rows = [r for r in rows if r.get("t", "") >= since]
     rows = rows[-n:]
     if rows and rows[0]["role"] == "model":  # 履歴は相手の発言から始める
         rows = rows[1:]
