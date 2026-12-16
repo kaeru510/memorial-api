@@ -1883,7 +1883,22 @@
     } catch (e) { notice("⚠️ " + e.message); }
     loadGpu();
   }
-  loadGpu();
+  // 開いたとき・スマホでこの画面に戻ってきたときに、GPU が止まっていれば借りる（2026-12-16。
+  // 使わないまま30分たつとサーバーが返す。開いたままの画面が借り直し続けないよう、定期の確かめでは借りない）
+  let gpuAutoAt = 0;
+  async function gpuAuto() {
+    if (document.visibilityState !== "visible" || Date.now() - gpuAutoAt < 60000) return;
+    await loadGpu();
+    if (gpuState.running || !gpuState.ready) return;
+    gpuAutoAt = Date.now();
+    try {
+      const r = await fetch("/api/colab/start", { method: "POST" });
+      if (r.ok) notice("GPU を借りています（約5分かかります）", 6000);
+    } catch (e) {}
+    loadGpu();
+  }
+  document.addEventListener("visibilitychange", gpuAuto);
+  gpuAuto();
   setInterval(loadGpu, 10000);
 
 

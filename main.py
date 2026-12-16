@@ -608,12 +608,16 @@ os.makedirs(STATIC_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+LAST_ACT = [time.time()]  # 最後に人が操作した時刻（GPU を自動で返すため。2026-12-16）
+
 @app.middleware("http")
 async def no_stale_pages(request, call_next):
     """画面（html・js）はブラウザに毎回確かめさせる（変わっていなければ 304 で中身は送らない）。
     アプリを直したあとも、ブラウザが前の画面を使い続けていた（2026-12-15 試験で見つけた）"""
-    res = await call_next(request)
     path = request.url.path
+    if request.method == "POST" and path not in ("/api/colab/start", "/api/colab/stop"):
+        LAST_ACT[0] = time.time()  # 人が何かした（話す・学習・保存など。画面の定期の問い合わせは GET だけ）
+    res = await call_next(request)
     if path == "/" or path.endswith((".html", ".js", ".css")):
         res.headers["Cache-Control"] = "no-cache"
     return res
@@ -1052,6 +1056,31 @@ prep.init(get_url=fetch_latest_colab_url, headers=TUNNEL_HEADERS, upload_model=u
           colab_status=lambda: {"connected": colab_tts_ready, "vc_ready": colab_vc_ready},
           current_model=models.current_id)
 app.include_router(prep.router)
+
+GPU_IDLE_MIN = float(os.environ.get("GPU_IDLE_MIN", "30"))
+
+def gpu_idle_watch():
+    """しばらく誰も操作しなければ GPU を返す（スマホで開けば画面が借り直す。2026-12-16）。
+    声の学習・試しの間と、顔の動きと表情を描いている間は返さない"""
+    import colab_launch
+    while True:
+        time.sleep(60)
+        try:
+            st = colab_launch.state
+            if not st.get("runtime") or st.get("state") == "starting":
+                continue
+            idle = time.time() - LAST_ACT[0]
+            if idle < GPU_IDLE_MIN * 60 or prep.trial_active():
+                continue
+            look, _, h = _look_stage()
+            if 30 <= look < 70 and h:  # 描いている途中
+                continue
+            print(f"💤 {idle / 60:.0f}分 操作がないので GPU を返します", flush=True)
+            colab_launch.stop()
+        except Exception as e:
+            print(f"ℹ️ GPU を返す見張りで失敗: {e}", flush=True)
+
+threading.Thread(target=gpu_idle_watch, daemon=True).start()
 
 # アバターの書き出し・読み込み（/static/avatar.html）: 別の PC で同じアバターを動かすため
 def set_idle(frames, fps):

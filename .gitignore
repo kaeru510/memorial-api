@@ -55,3 +55,6 @@ brain/
 # 手元のサーバーの記録（2026-12-13）
 server_out.log
 server_err.log
+keep_app.log
+server_out.prev.log
+server_err.prev.log
