@@ -758,6 +758,8 @@
         statusDot.className = "status-dot listening";
         statusText.innerText = "聞いています...";
       }
+      if (VM.on && EAR.start == null && audioCtx) EAR.start = audioCtx.currentTime - 1.2;  // 話し始め（聞き取りは約1秒遅れる）
+      eyePrefetch();  // しばらく話していなかったら、話している間にカメラを見ておく（送ってから見ると返事が遅れる）
       let text = Array.from(res).map(r => r[0].transcript).join("");
       if (VM.skip) {
         text = text.replace(/\s/g, "");
@@ -788,6 +790,7 @@
       }
       const recognizedText = textInput.value.trim();
       if (recognizedText) {
+        VM.audio = VM.on ? EAR.take() : null;  // この1言の声（耳で話し手を見分ける）
         const sent = sendMessage();
         // 声で話す: 返事を待つ間・話している間も聞く（話しかけたら止める）。終わったらまた聞く
         if (VM.on) { setTimeout(voiceListen, 300); sent.finally(voiceListen); }
@@ -1265,8 +1268,14 @@
     }
     textInput.value = "";
     updateTyping();
+    const audio = VM.audio; VM.audio = null;
     await waitIdle();  // あいさつや質問を話している途中なら、話し終わってから送る
-    const look_id = await eyeForChat();  // しばらく話していなかったら、誰が話しかけたか見る
+    // しばらく話していなかったら、誰が話しかけたか見る。声で話すでは、1言ごとに声でも聞き分ける
+    const [look_id, heard] = await Promise.all([eyeForChat(), earForChat(audio)]);
+    if (heard && heard.pid && !eyeSawAlone()) {  // カメラに1人だけ映ってすぐなら顔、それ以外は声で分かった人
+      const sel = document.getElementById("speakerSelect");
+      if (sel.value !== heard.pid) await eyeSelect(heard.pid);
+    }
     // 2026-12-15: ホームでは姿・声・人柄を変えない（直しは 学習 の画面で）。会話は話している人の記憶になる
     await runTurn({ message: text, mode: "chat", look_id });
     eyeCheckStranger();
@@ -1278,8 +1287,70 @@
   // 誰かは手元で見分け（トークンを使わない）、話している人を自動で選ぶ。Gemini に顔を見せるのは
   // あいさつ・人が替わった・初めての人 のときだけ（1枚 256 トークン）。初めての人には はじめまして と名前を聞く
   // ====================================================
-  const EYE = { id: "", state: "", lastTurn: 0 };
+  const EYE = { id: "", state: "", lastTurn: 0, pending: null, before: "", solo: null };
   const EYE_IDLE_MS = 3 * 60 * 1000;
+  const EYE_SOLO_MS = 90 * 1000;  // 1人だけ映って顔で分かってから、この間の声はその人の声として覚える
+  function eyeSawAlone() { return !!EYE.solo && Date.now() - EYE.solo.t < EYE_SOLO_MS; }
+  function eyePrefetch() {  // 話し始め・打ち始めに、要るなら目を開けておく
+    if (EYE.pending || EYE.state === "stranger" || Date.now() - EYE.lastTurn < EYE_IDLE_MS || turnBusy) return;
+    EYE.before = document.getElementById("speakerSelect").value;
+    EYE.pending = glance();
+  }
+  // 耳: 声で話すの1言を、16kHz の wav にしてサーバーで見分ける（録音は残さない）
+  const EAR = {
+    node: null, src: null, track: null, buf: [], start: null,
+    watch(ctx, track) {
+      if (!track || this.track === track) return;
+      try {
+        this.stop();
+        this.src = ctx.createMediaStreamSource(new MediaStream([track]));
+        this.node = ctx.createScriptProcessor(4096, 1, 1);
+        this.node.onaudioprocess = (e) => {
+          const x = new Float32Array(e.inputBuffer.getChannelData(0));
+          this.buf.push([ctx.currentTime - x.length / ctx.sampleRate, x]);
+          while (this.buf.length && this.buf[0][0] < ctx.currentTime - 20) this.buf.shift();  // 20秒より前は捨てる
+        };
+        this.src.connect(this.node);
+        this.node.connect(ctx.destination);  // つながないと動かない（出すのは無音）
+        this.track = track;
+      } catch (e) { this.node = null; this.track = null; }
+    },
+    stop() {
+      try { if (this.src) this.src.disconnect(); if (this.node) this.node.disconnect(); } catch (e) {}
+      this.src = this.node = this.track = null; this.buf = []; this.start = null;
+    },
+    take() {  // 話し始めから今までの声（1秒より短ければ null）
+      const t0 = this.start;
+      this.start = null;
+      if (t0 == null || !this.buf.length || !audioCtx) return null;
+      const sr = audioCtx.sampleRate, parts = this.buf.filter(([t, x]) => t + x.length / sr > t0);
+      const n = parts.reduce((a, [, x]) => a + x.length, 0);
+      if (n < sr) return null;
+      const all = new Float32Array(n);
+      let k = 0;
+      for (const [, x] of parts) { all.set(x, k); k += x.length; }
+      const m = Math.floor(n * 16000 / sr), pcm = new Int16Array(m);
+      for (let i = 0; i < m; i++) {
+        const v = all[Math.min(n - 1, Math.round(i * sr / 16000))];
+        pcm[i] = Math.max(-1, Math.min(1, v)) * 32767;
+      }
+      const head = new DataView(new ArrayBuffer(44)), w = (o, str) => [...str].forEach((c, i) => head.setUint8(o + i, c.charCodeAt(0)));
+      w(0, "RIFF"); head.setUint32(4, 36 + m * 2, true); w(8, "WAVEfmt "); head.setUint32(16, 16, true);
+      head.setUint16(20, 1, true); head.setUint16(22, 1, true); head.setUint32(24, 16000, true); head.setUint32(28, 32000, true);
+      head.setUint16(32, 2, true); head.setUint16(34, 16, true); w(36, "data"); head.setUint32(40, m * 2, true);
+      return new Blob([head, pcm], { type: "audio/wav" });
+    }
+  };
+  async function earForChat(audio) {
+    if (!audio) return null;
+    try {
+      const fd = new FormData();
+      fd.append("audio", audio, "say.wav");
+      fd.append("solo_pid", eyeSawAlone() ? EYE.solo.pid : "");
+      const r = await fetch("/api/hear", { method: "POST", body: fd });
+      return r.ok ? await r.json() : null;
+    } catch (e) { return null; }
+  }
   async function glance() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return null;
     let stream = null;
@@ -1312,6 +1383,7 @@
   async function applyLook(r) {
     if (!r) return;
     EYE.id = r.look_id; EYE.state = r.state;
+    EYE.solo = r.state === "known" && r.pid && r.n === 1 ? { pid: r.pid, t: Date.now() } : null;
     if (r.state === "known" && r.pid) await eyeSelect(r.pid);
     else if (r.state === "stranger") document.getElementById("speakerSelect").value = "guest";  // 名前が分かるまでは記憶しない
     // unsure（どちらとも言えない）・none（顔が映っていない）は、選んである人のまま
@@ -1321,9 +1393,13 @@
       if (await eyeCheckStranger()) return "";
       return EYE.id;
     }
-    if (Date.now() - EYE.lastTurn < EYE_IDLE_MS) return "";
-    const before = document.getElementById("speakerSelect").value;
-    const r = await glance();
+    let r, before;
+    if (EYE.pending) { r = await EYE.pending; before = EYE.before; EYE.pending = null; }  // 話している間に見ておいた
+    else {
+      if (Date.now() - EYE.lastTurn < EYE_IDLE_MS) return "";
+      before = document.getElementById("speakerSelect").value;
+      r = await glance();
+    }
     if (!r) return "";
     await applyLook(r);
     if (r.state === "stranger") return r.look_id;
@@ -1455,6 +1531,7 @@
     }
   }
 
+  textInput.addEventListener("input", () => eyePrefetch());
   textInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
@@ -2277,6 +2354,7 @@
       const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       VM.mic = s.getAudioTracks()[0];
       DT.watch(ensureAudioCtx(), VM.mic);  // 本人の声と反響の見分けを始める
+      EAR.watch(ensureAudioCtx(), VM.mic);  // 1言ごとの声を取っておく（話している家族を声で見分ける）
     } catch (e) { VM.mic = null; }
     return VM.mic;
   }
@@ -2294,6 +2372,7 @@
     if (!VM.on || VM.muted || isListening) return;
     VM.barge = true;
     VM.skip = ""; VM.heard = "";
+    EAR.start = null;
     clearTimeout(VM.endTimer);
     textInput.value = "";
     document.getElementById("voiceText").innerText = "";
@@ -2314,6 +2393,7 @@
     if (isListening && recognition) recognition.abort();
     if (VM.mic) { VM.mic.stop(); VM.mic = null; }  // マイクを閉じる
     DT.stop();
+    EAR.stop();
     updateTyping();
   }
   function toggleVoiceMute() {

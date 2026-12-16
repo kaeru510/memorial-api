@@ -7,7 +7,8 @@ face_id.py - カメラの1コマから、話しかけている人を見分ける
   - 山田さんの方針: 目は要るときだけ開ける（画面があいさつの前と、しばらく話していなかった後に1コマ撮る）
 
 使い方:
-  r = face_id.look(jpeg_bytes, people)  → {"state": "known"/"stranger"/"unsure"/"none", "pid", "score", "feat", "crop"}
+  r = face_id.look(jpeg_bytes, people)  → {"state": "known"/"stranger"/"unsure"/"none", "pid", "score", "feat", "crop",
+                                          "n": 映っている顔の数, "others": 一緒に映っている知っている人}
 """
 import os
 import threading
@@ -47,12 +48,12 @@ def _models():
         return _det, _rec
 
 
-def _crop(img, f, size=384):
-    """Gemini に見せる顔のまわり（顔の大きさの約2.4倍の四角。表情と肩のあたりまで）"""
-    x, y, w, h = f[:4]
-    cx, cy, m = x + w / 2, y + h / 2, 1.2 * max(w, h)
+def _crop(img, fs, size=384):
+    """Gemini に見せる顔のまわり（顔の大きさの約2.4倍の四角。表情と肩のあたりまで）。何人も映っていれば全員が入るように"""
+    m = 1.2 * max(max(f[2], f[3]) for f in fs)
     H, W = img.shape[:2]
-    x0, y0, x1, y1 = (int(max(0, v)) for v in (cx - m, cy - m, min(W, cx + m), min(H, cy + m)))
+    x0 = max(0, int(min(f[0] + f[2] / 2 for f in fs) - m)); x1 = min(W, int(max(f[0] + f[2] / 2 for f in fs) + m))
+    y0 = max(0, int(min(f[1] + f[3] / 2 for f in fs) - m)); y1 = min(H, int(max(f[1] + f[3] / 2 for f in fs) + m))
     c = img[y0:y1, x0:x1]
     s = size / max(c.shape[:2])
     c = cv2.resize(c, (max(1, int(c.shape[1] * s)), max(1, int(c.shape[0] * s))))
@@ -70,11 +71,21 @@ def look(jpeg, people):
     with _lock:
         det.setInputSize((img.shape[1], img.shape[0]))
         _, faces = det.detect(img)
-    if faces is None or not len(faces):
+    faces = [f for f in (faces if faces is not None else []) if min(f[2], f[3]) >= MIN_FACE]
+    if not faces:
         return {"state": "none"}
-    f = max(faces, key=lambda r: r[2] * r[3])  # 何人も映っていたら、一番大きく映っている人（カメラに一番近い人）
-    if min(f[2], f[3]) < MIN_FACE:
-        return {"state": "none"}
+    # 何人も映っていたら、一番大きく映っている人（カメラに一番近い人）を話し手に。声で話すでは、1言ごとに声で選び直す
+    faces = sorted(faces, key=lambda r: -r[2] * r[3])[:4]
+    seen = [_who(rec, img, f, people) for f in faces]
+    feat, best, best_pid = seen[0]
+    state = "known" if best >= SAME else ("stranger" if best < NEW else "unsure")
+    others = [p for _, s, p in seen[1:] if s >= SAME and p and p != best_pid]
+    return {"state": state, "pid": best_pid if state == "known" else None, "score": round(best, 3),
+            "feat": feat, "crop": _crop(img, faces), "n": len(faces), "others": list(dict.fromkeys(others))}
+
+
+def _who(rec, img, f, people):
+    """1つの顔の特徴と、一番近い家族（特徴, 近さ, id）"""
     with _lock:
         feat = rec.feature(rec.alignCrop(img, f)).flatten()
     feat = feat / (np.linalg.norm(feat) + 1e-9)
@@ -85,9 +96,7 @@ def look(jpeg, people):
             s = float(np.max(np.asarray(fs, np.float32) @ feat))
             if s > best:
                 best, best_pid = s, pid
-    state = "known" if best >= SAME else ("stranger" if best < NEW else "unsure")
-    return {"state": state, "pid": best_pid if state == "known" else None, "score": round(best, 3),
-            "feat": feat, "crop": _crop(img, f)}
+    return feat, best, best_pid
 
 
 def add_face(person, feat):

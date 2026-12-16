@@ -535,6 +535,17 @@ def remember_face(pid, feat):
     return True
 
 
+def remember_voice(pid, feat):
+    """声で話すの1言の声の特徴をその人に足す（voice_id.add_voice。録音は残さない）。2026-12-16"""
+    import voice_id
+    with _lock:
+        people = list_people()
+        if pid not in people or not voice_id.add_voice(people[pid], feat):
+            return False
+        _write(PEOPLE_PATH, people)
+    return True
+
+
 def find_person_by_name(name):
     """名前か呼び方が同じ家族の id（初めて見た顔が、もう登録してある家族だったとき）"""
     n = (name or "").replace(" ", "").replace("　", "")

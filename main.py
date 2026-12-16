@@ -208,11 +208,23 @@ SEE_NOTE = ("添えた画像は、いま目の前にいる相手の顔です。�
 def greet_message(person_id, look=None):
     """開いたときのあいさつを頼む文（相手には見せない）。look = アバターの目で見た結果（初めての人なら はじめまして）"""
     see = SEE_NOTE if look and look.get("crop") else ""
+    people = brain.list_people()
     if look and look["state"] == "stranger":
+        # 名前だけ登録してあって、まだ顔を覚えていない家族がいれば、はじめましてと決めつけない（2026-12-16）
+        faceless = [p.get("call_name") or p.get("name") for p in people.values() if not p.get("faces") and p.get("name")]
+        if faceless:
+            return ("（だれかが、いま会いに来てくれました。顔をまだよく覚えていないので、だれか分かりません。"
+                    f"家族の {'・'.join(faceless[:5])} のだれかかもしれないし、初めて会う人かもしれません。"
+                    "はじめましてと決めつけず、あなたから先に、やさしく あいさつして、だれか聞いてください。"
+                    f"{see}この括弧の中の文には触れないでください）")
         return ("（初めて見る人が、いま会いに来てくれました。あなたから先に、はじめましてと短く自己紹介して、"
                 f"相手の名前を聞いてください。{see}この括弧の中の文には触れないでください）")
-    person = brain.list_people().get(person_id) or {}
+    person = people.get(person_id) or {}
     call = person.get("call_name") or person.get("name") or ""
+    others = [people[o].get("call_name") or people[o].get("name") for o in (look or {}).get("others", []) if o in people]
+    if call and others:  # 何人も一緒に来てくれた
+        return (f"（{'と'.join([call] + others)}が、いっしょに会いに来てくれました。あなたから先に、"
+                f"みんなの名前を呼んで短くあいさつして、ひとこと話しかけてください。{see}この括弧の中の文には触れないでください）")
     who = f"{call}が" if call else "相手が"
     return (f"（{who}いま会いに来てくれました。あなたから先に、短くあいさつして、ひとこと話しかけてください。"
             f"{see}この括弧の中の文には触れないでください）")
@@ -480,7 +492,29 @@ def api_look(image: UploadFile = File(...)):
             LOOKS.pop(k, None)
         LOOKS[look_id] = {**r, "used": False, "tries": 0, "t": t}
     print(f"👀 見た: {r['state']} {r.get('pid') or ''} 近さ {r.get('score', '-')}（{time.time() - t:.2f}秒）")
-    return {"look_id": look_id, "state": r["state"], "score": r.get("score"), **_person_brief(r.get("pid"))}
+    return {"look_id": look_id, "state": r["state"], "score": r.get("score"), "n": r.get("n", 0),
+            "others": r.get("others", []), **_person_brief(r.get("pid"))}
+
+@app.post("/api/hear")
+def api_hear(audio: UploadFile = File(...), solo_pid: str = Form("")):
+    """声で話すの1言から、話している家族を見分ける（耳）。solo_pid = さっきカメラに1人だけ映っていて顔で分かった人。
+    その人の声だと考えてよいとき（ほかの家族の声に近くない）は、その声を覚える"""
+    import voice_id
+    t = time.time()
+    try:
+        feat = voice_id.features(audio.file.read())
+    except Exception as e:
+        print(f"⚠️ 声を見分けられませんでした: {e}")
+        return {"pid": None}
+    if feat is None:
+        return {"pid": None}
+    people = brain.list_people()
+    pid, score, nearest = voice_id.who(feat, people)
+    learned = False
+    if solo_pid in people and (nearest in (None, solo_pid) or (score or 0) < voice_id.SAME):
+        learned = brain.remember_voice(solo_pid, feat)
+    print(f"👂 聞いた: {pid or '分からない'} 近さ {score}{'（声を覚えた: ' + solo_pid + '）' if learned else ''}（{time.time() - t:.2f}秒）")
+    return {"pid": pid, "score": score, **({"name": people[pid].get("name", "")} if pid else {})}
 
 @app.get("/api/look/{look_id}")
 def api_look_state(look_id: str):
@@ -551,7 +585,7 @@ def look_for_turn(req):
     note = ""
     if stranger:
         threading.Thread(target=_register_stranger, args=(req.look_id, req.message), daemon=True).start()
-        note = ("この相手とは初めて会いました。あなたは さっき はじめまして と自己紹介して名前を聞いています。"
+        note = ("あなたは さっき、この相手に だれか（名前）を聞いています。"
                 "名前を教えてもらえたら、その名前で呼んで、うれしく迎えてください。")
     if image and req.mode == "chat":
         note += SEE_NOTE
@@ -1889,7 +1923,8 @@ def api_progress():
 @app.get("/api/people")
 def api_people():
     # 顔の特徴（数の並び）は画面に送らない。覚えている顔の数だけ
-    return {pid: {**{k: v for k, v in p.items() if k != "faces"}, "faces_n": len(p.get("faces") or [])}
+    return {pid: {**{k: v for k, v in p.items() if k not in ("faces", "voices")},
+                  "faces_n": len(p.get("faces") or []), "voices_n": len(p.get("voices") or [])}
             for pid, p in brain.list_people().items()}
 
 @app.post("/api/people")

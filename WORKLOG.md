@@ -213,3 +213,8 @@
 - face_id.py（OpenCV YuNet＋SFace、モデルは voice_data/face_models に初回に落とす）、brain.remember_face・find_person_by_name、main.py の /api/look・/api/look/{id}・/api/look/{id}/assign と look_for_turn、live_voice は画像を受け取る（中くらいの細かさ 256 トークン）
 - 画面: あいさつの前と、3分話していなかった後に glance()。人が替わった・初めての人のときだけ look_id を付けて Gemini に顔を見せる
 - 試験は 案_カメラで話している人を見分ける.md に。試験で書き換えた brain/ は控えから戻した
+
+## 2026-12-16 午後 耳（声で話し手）・何人も・顔を覚えていない家族
+- voice_id.py（ECAPA）と /api/hear、brain.remember_voice。画面は EAR（マイクの20秒をためて1言を 16kHz wav に）、eyePrefetch（話し始めにカメラ）
+- face_id.look は映っている全員を見分ける（n・others）。あいさつは みんなの名前を呼ぶ。顔を覚えていない家族がいれば はじめまして と決めつけない
+- 試験と数字は 案_カメラで話している人を見分ける.md の 3段目。試験で書き換えた brain/ は控えから戻した
