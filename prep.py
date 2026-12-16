@@ -29,10 +29,11 @@ import vc_download
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.join(HERE, "voice_tools")
-PREP_DIR = os.environ.get("PREP_DIR") or os.path.join(HERE, "voice_data", "prep")
+import paths
+PREP_DIR = os.environ.get("PREP_DIR") or os.path.join(paths.VOICE_DATA, "prep")
 STATE_FILE = os.path.join(PREP_DIR, "state.json")
 # 自分を残す のインタビューで撮った録画（アバターが話している間は止めてある）。学習画面に入るたび・戻るで空にする
-REC_DIR = os.environ.get("REC_DIR") or os.path.join(HERE, "voice_data", "learn", "rec")
+REC_DIR = os.environ.get("REC_DIR") or os.path.join(paths.VOICE_DATA, "learn", "rec")
 TEST_TEXT = "やあ、よく来たね。元気にしてたかい。今日はゆっくりしていきなさい。"
 
 router = APIRouter()

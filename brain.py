@@ -17,7 +17,8 @@ import time
 import uuid as _uuid
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-BRAIN_DIR = os.path.join(BASE_DIR, "brain")
+import paths
+BRAIN_DIR = os.path.join(paths.DATA, "brain")
 PERSONA_PATH = os.path.join(BRAIN_DIR, "persona.json")
 PEOPLE_PATH = os.path.join(BRAIN_DIR, "people.json")
 LOG_DIR = os.path.join(BRAIN_DIR, "logs")

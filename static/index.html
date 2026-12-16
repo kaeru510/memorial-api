@@ -172,6 +172,9 @@
               transform: translateX(-100%); transition: transform .25s ease; padding: 16px 12px; overflow-y: auto; border-radius: 0 16px 16px 0;
               display: flex; flex-direction: column; gap: 2px; visibility: hidden; }
     .drawer.open { transform: none; visibility: visible; }
+    /* 話すだけ（おじいちゃんのアプリ。サーバーが body に付ける）: 学習・≡・モデルの切り替えを出さない */
+    body.talk-only #learnBtn, body.talk-only .top-bar .opener, body.talk-only .model-btn svg { display: none; }
+    body.talk-only .model-btn { pointer-events: none; }
     .drawer .sec { color: var(--text3); font-size: 12px; padding: 16px 16px 6px; }
     .drawer a, .drawer label, .drawer .item { color: var(--text); text-decoration: none; padding: 12px 16px; border-radius: 24px; font-size: 14px;
               display: flex; align-items: center; gap: 14px; cursor: pointer; }

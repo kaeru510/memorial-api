@@ -31,7 +31,8 @@ import vc_download
 
 FORMAT, VERSION = "memorial-avatar", 1
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATA = os.path.join(HERE, "voice_data")
+import paths
+DATA = paths.VOICE_DATA
 COPY_DIR = os.environ.get("AVATAR_COPY_DIR", os.path.join(DATA, "avatar_colab"))
 EXPORT_DIR = os.environ.get("AVATAR_EXPORT_DIR", os.path.join(DATA, "exports"))
 BACKUP_DIR = os.environ.get("AVATAR_BACKUP_DIR", os.path.join(DATA, "avatar_backups"))

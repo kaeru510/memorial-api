@@ -23,7 +23,7 @@ if sys.platform == "win32":
     except Exception:
         pass
 from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
@@ -39,7 +39,7 @@ from google.genai import types
 
 # 1. Basic認証
 ADMIN_USERNAME = "a"
-ADMIN_PASSWORD = "a"
+ADMIN_PASSWORD = os.environ.get("APP_PASSWORD") or "a"  # おじいちゃんのアプリは start_grandpa.ps1 が付ける
 
 # 2. Gemini API キー（コードには書かず、環境変数 or 同じフォルダの .env から読み込む）
 def load_env_file(path):
@@ -92,11 +92,14 @@ def normalize_emotion(emotion):
 # ====================================================
 # ファイルパス設定
 # ====================================================
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+import paths
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))  # プログラムの場所
+DATA_DIR = paths.DATA  # データの置き場（アバター生成はプログラムと同じ、おじいちゃんは別。paths.py）
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-FACE_IMG_PATH = os.path.join(BASE_DIR, "face.jpg")
-OUTPUT_AUDIO_PATH = os.path.join(BASE_DIR, "output.wav")
-FINAL_VIDEO_PATH = os.path.join(BASE_DIR, "final_output.mp4")
+AV_STATIC = paths.AV_STATIC  # 今のモデルの待機動画
+FACE_IMG_PATH = os.path.join(DATA_DIR, "face.jpg")
+OUTPUT_AUDIO_PATH = os.path.join(DATA_DIR, "output.wav")
+FINAL_VIDEO_PATH = os.path.join(DATA_DIR, "final_output.mp4")
 
 # ====================================================
 # 1. Gemini の初期化
@@ -159,8 +162,8 @@ def get_chat(person_id):
 #   live_vc は Colab の声変換が準備できているときだけ使い、だめなら classic に戻る
 # ----------------------------------------------------
 VOICE_ENGINE = os.environ.get("VOICE_ENGINE", "live_vc").strip()
-VC_MODEL_PATH = os.environ.get("VC_MODEL_PATH", os.path.join(BASE_DIR, "voice_data", "seedvc_live", "model.pth"))
-VC_REF_PATH = os.environ.get("VC_REF_PATH", os.path.join(BASE_DIR, "voice_data", "seedvc_live", "ref.wav"))
+VC_MODEL_PATH = os.environ.get("VC_MODEL_PATH", os.path.join(DATA_DIR, "voice_data", "seedvc_live", "model.pth"))
+VC_REF_PATH = os.environ.get("VC_REF_PATH", os.path.join(DATA_DIR, "voice_data", "seedvc_live", "ref.wav"))
 # 変換のしかた（モデルと同じフォルダの settings.json。なければ今までの小さいモデルの変換）。"id" が Colab のものと違えば送り直す
 VC_SETTINGS_PATH = os.path.join(os.path.dirname(VC_MODEL_PATH), "settings.json")
 
@@ -301,7 +304,7 @@ except Exception as e:
 SYNC_ENDPOINTS = [
     "https://api.cl1p.net/kaeru510-memorial"
 ]
-CACHE_URL_FILE = os.path.join(BASE_DIR, "colab_url.txt")
+CACHE_URL_FILE = os.path.join(DATA_DIR, "colab_url.txt")
 
 _ntfy_cache = {"url": None, "checked": 0.0}
 
@@ -605,9 +608,26 @@ def look_for_turn(req):
 
 
 os.makedirs(STATIC_DIR, exist_ok=True)
+@app.get("/static/{name}")
+def av_static(name: str):
+    """今のモデルの待機動画はデータの置き場から（おじいちゃんのアプリは別の顔。2026-12-16）。ほかは画面の static"""
+    p = os.path.join(AV_STATIC, name)
+    if os.path.basename(name) == name and name.startswith("avatar_idle") and (paths.SEPARATE or os.path.isfile(p)):
+        if os.path.isfile(p):
+            return FileResponse(p)
+        raise HTTPException(404)  # 別のアプリの顔を出さない
+    p = os.path.join(STATIC_DIR, name)
+    if os.path.basename(name) == name and os.path.isfile(p):
+        return FileResponse(p)
+    raise HTTPException(404)
+
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+# 話すだけ（おじいちゃんのアプリ）で受け付けない操作。会話・見分け・思い出・GPU を借りるのは使える（2026-12-16）
+TALK_ONLY_BLOCK = ("/api/avatar/", "/api/colab/stop", "/api/colab_url", "/api/learn/", "/api/models/", "/api/people/",
+                   "/api/persona", "/api/prep/", "/api/setup_emotions", "/api/stream/start", "/api/undo", "/api/voices/select",
+                   "/upload_avatar")
 LAST_ACT = [time.time()]  # 最後に人が操作した時刻（GPU を自動で返すため。2026-12-16）
 
 @app.middleware("http")
@@ -615,6 +635,8 @@ async def no_stale_pages(request, call_next):
     """画面（html・js）はブラウザに毎回確かめさせる（変わっていなければ 304 で中身は送らない）。
     アプリを直したあとも、ブラウザが前の画面を使い続けていた（2026-12-15 試験で見つけた）"""
     path = request.url.path
+    if paths.TALK_ONLY and request.method != "GET" and path.startswith(TALK_ONLY_BLOCK):
+        return JSONResponse({"detail": "このアプリでは使えません（話すだけ）"}, status_code=403)
     if request.method == "POST" and path not in ("/api/colab/start", "/api/colab/stop"):
         LAST_ACT[0] = time.time()  # 人が何かした（話す・学習・保存など。画面の定期の問い合わせは GET だけ）
     res = await call_next(request)
@@ -632,6 +654,9 @@ class ChatRequest(BaseModel):
 def read_root():
     index_file = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(index_file):
+        if paths.TALK_ONLY:  # 話すだけ: 学習・設定・モデルの切り替えを出さない（画面の CSS が body.talk-only で隠す）
+            html = open(index_file, encoding="utf-8").read().replace("<body>", '<body class="talk-only">', 1)
+            return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
         return FileResponse(index_file)
     return {"message": "index.html が見つかりません。"}
 
@@ -889,8 +914,8 @@ def render_segment(index, wav_future, clock, emotion="normal"):
     """音声合成の完了を待ち、再生開始見込み時刻のコマから動画を生成して mp4 のバイト列を返す"""
     global render_sec_ema
     wav_bytes = wav_future.result()
-    wav_path = os.path.join(BASE_DIR, f"seg_{index}.wav")
-    mp4_path = os.path.join(BASE_DIR, f"seg_{index}.mp4")
+    wav_path = os.path.join(DATA_DIR, f"seg_{index}.wav")
+    mp4_path = os.path.join(DATA_DIR, f"seg_{index}.mp4")
     with open(wav_path, "wb") as f:
         f.write(wav_bytes)
 
@@ -1088,17 +1113,23 @@ def set_idle(frames, fps):
     IDLE_TOTAL_FRAMES, IDLE_FPS = int(frames), float(fps)
 
 avatar_pack.init(get_url=fetch_latest_colab_url, headers=TUNNEL_HEADERS, vc_dir=os.path.dirname(VC_MODEL_PATH),
-                 upload_model=upload_vc_model, static_dir=STATIC_DIR, face_path=FACE_IMG_PATH,
+                 upload_model=upload_vc_model, static_dir=AV_STATIC, face_path=FACE_IMG_PATH,
                  brain_dir=brain.BRAIN_DIR, set_idle=set_idle, on_brain_changed=brain._bump,
                  sync_idle=lambda: sync_idle_video())  # 下で定義
 app.include_router(avatar_pack.router)
 
 # 顔がまだ1つもない（はじめて使う）ときは、マネキンから始める（Colab には見回りが送る）
 if not os.path.exists(FACE_IMG_PATH) and not os.path.isdir(avatar_pack.COPY_DIR):
-    _mq = os.path.join(BASE_DIR, "voice_data", "mannequin")
+    _mq = os.path.join(paths.SHARED, "mannequin")
     if os.path.isdir(os.path.join(_mq, "pack")):
         shutil.copytree(os.path.join(_mq, "pack"), avatar_pack.COPY_DIR)
         shutil.copy(os.path.join(_mq, "mannequin.jpg"), FACE_IMG_PATH)
+        for _e in ("", "_happy", "_calm", "_sad"):  # 待機動画も（GPU につながる前から動く。つながると見回りが受け取り直す）
+            _src = os.path.join(_mq, "pack", f"base_avatar_loop{_e}.mp4")
+            if os.path.exists(_src) and not os.path.exists(os.path.join(AV_STATIC, f"avatar_idle{_e}.mp4")):
+                # 元の動画はブラウザで再生できない形（mpeg4）なので h264 に直す
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", _src, "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                                "-crf", "23", "-an", os.path.join(AV_STATIC, f"avatar_idle{_e}.mp4")], timeout=120)
         print("🧑‍🎨 顔がまだないので、マネキンから始めます")
 
 remote_executor = ThreadPoolExecutor(max_workers=4)  # 区間を並行して Colab に依頼する
@@ -1446,8 +1477,8 @@ def _sync_idle_video():
     res.raise_for_status()
     if len(res.content) < 1000:
         raise RuntimeError("待機動画が空です")
-    dest = os.path.join(STATIC_DIR, "avatar_idle.mp4")
-    backup = os.path.join(STATIC_DIR, "avatar_idle_backup.mp4")
+    dest = os.path.join(AV_STATIC, "avatar_idle.mp4")
+    backup = os.path.join(AV_STATIC, "avatar_idle_backup.mp4")
     if os.path.exists(dest) and not os.path.exists(backup):
         shutil.copy(dest, backup)  # 初回のみ、元の待機動画を退避
     with open(dest, "wb") as f:
@@ -1462,7 +1493,7 @@ def _sync_idle_video():
             r = requests.get(f"{fetch_latest_colab_url()}/api/idle_video", params={"emotion": emo},
                              headers=TUNNEL_HEADERS, timeout=60)
             if r.ok and len(r.content) > 1000:
-                with open(os.path.join(STATIC_DIR, f"avatar_idle_{emo}.mp4"), "wb") as f:
+                with open(os.path.join(AV_STATIC, f"avatar_idle_{emo}.mp4"), "wb") as f:
                     f.write(r.content)
                 emotions.append(emo)
         except Exception as e:
@@ -1529,7 +1560,7 @@ def _upload_avatar(file):
     print("=" * 50)
 
     # 1. ローカルの face.jpg を上書き保存
-    temp_face_path = os.path.join(BASE_DIR, "face.jpg")
+    temp_face_path = FACE_IMG_PATH
     content = file.file.read()
     with open(temp_face_path, "wb") as f:
         f.write(content)
@@ -1541,7 +1572,7 @@ def _upload_avatar(file):
         print("🚀 Colab で新しいアバターのループ動画＆キャッシュを生成中...")
         colab_url = fetch_latest_colab_url()
         setup_success = False
-        dest_idle_path = os.path.join(STATIC_DIR, "avatar_idle.mp4")
+        dest_idle_path = os.path.join(AV_STATIC, "avatar_idle.mp4")
 
         # 【推奨ルート】開始だけ依頼して進み具合を確認（約10分の処理でも接続切れの影響を受けない）
         try:
@@ -1605,7 +1636,7 @@ def _upload_avatar(file):
 def setup_emotions():
     """現在のアバター写真（face.jpg）から感情ループ（うれしい・穏やか・悲しい）だけを追加生成する"""
     t0 = time.time()
-    face_path = os.path.join(BASE_DIR, "face.jpg")
+    face_path = FACE_IMG_PATH
     print("\n🎭 感情ループの生成を Colab に依頼します（約15分）...")
     try:
         with avatar_pack.busy():
@@ -1627,7 +1658,7 @@ def setup_emotions():
 #   感情（normal/happy/calm/sad）と同じ名前のスタイルがあればそれを使い、なければ Neutral を使う
 # ====================================================
 MAO_STYLE_IDS = dict(EMOTION_STYLE_IDS)
-VOICE_SETTING_FILE = os.path.join(BASE_DIR, "voice_setting.json")
+VOICE_SETTING_FILE = os.path.join(DATA_DIR, "voice_setting.json")
 current_voice = "mao"
 # 感情表現の強さ（intonationScale）。まおは標準で十分差が出るが、少量の録音で学習した声は
 # 標準（重み1）だと感情の差が合成の揺れに埋もれるため最大（2.0 = 重み10）にする（2026-10-03 聞き比べで確認）
@@ -1907,7 +1938,7 @@ def _look_stage():
         return 0, "マネキン", None
     # 写真を選ぶと前の顔の写しは控えに移り、全部描き終わると新しい写しができる。写しがない = 描いている途中
     if os.path.isdir(avatar_pack.COPY_DIR):
-        emos = [e for e in ("happy", "calm", "sad") if os.path.exists(os.path.join(STATIC_DIR, f"avatar_idle_{e}.mp4"))]
+        emos = [e for e in ("happy", "calm", "sad") if os.path.exists(os.path.join(AV_STATIC, f"avatar_idle_{e}.mp4"))]
         return 70 + 10 * len(emos), f"本人の写真・動き・表情 {len(emos)}/3", None
     h = None
     try:
@@ -2047,7 +2078,7 @@ def start_face_stream(content):
     print(f"📷 新しい顔: 写真のまま話し始め、待機の動きを少しずつ描きます（仕事 {job_id}）")
     return job_id, face_b, copy_b
 
-MANNEQUIN_DIR = os.path.join(BASE_DIR, "voice_data", "mannequin")
+MANNEQUIN_DIR = os.path.join(paths.SHARED, "mannequin")
 MANNEQUIN_PACK = os.path.join(MANNEQUIN_DIR, "pack")  # 前もって作ったマネキンの顔（口パクの元・表情・顔の位置）
 
 class face_change:
@@ -2069,7 +2100,7 @@ def _restore_backup(face_b, copy_b):
 
 def _backup_current_face():
     """今の顔写真と顔の写し（口パクの元・表情）を控えへ。控えの場所を返す（ないものは None）"""
-    bdir = os.path.join(BASE_DIR, "voice_data", "avatar_backups")
+    bdir = os.path.join(DATA_DIR, "voice_data", "avatar_backups")
     os.makedirs(bdir, exist_ok=True)
     ts = undo_log.stamp()
     face_b = copy_b = None
@@ -2157,7 +2188,7 @@ def stream_current():
 @app.get("/api/stream/face")
 def stream_face():
     """試しのページの「今の顔写真で試す」用"""
-    for p in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "face.jpg"),):
+    for p in (FACE_IMG_PATH,):
         if os.path.exists(p):
             return FileResponse(p, media_type="image/jpeg")
     raise HTTPException(404, "顔写真がありません")
@@ -2195,7 +2226,7 @@ def set_colab_url(req: SetUrlRequest):
 
 
 # 学習画面（2026-12-15）: 入ったときの顔・声・人柄を控え、戻る で全部取り消す・保存 でそのまま使う
-learn.init(base_dir=BASE_DIR, face_img=FACE_IMG_PATH, copy_dir=avatar_pack.COPY_DIR, vc_dir=os.path.dirname(VC_MODEL_PATH),
+learn.init(base_dir=DATA_DIR, face_img=FACE_IMG_PATH, copy_dir=avatar_pack.COPY_DIR, vc_dir=os.path.dirname(VC_MODEL_PATH),
            face_change=face_change, install_face_pack=install_face_pack, start_face_stream=start_face_stream,
            mannequin_pack=MANNEQUIN_PACK, mannequin_img=os.path.join(MANNEQUIN_DIR, "mannequin.jpg"),
            colab_url=fetch_latest_colab_url, upload_voice=upload_vc_model, progress=api_progress,
@@ -2209,9 +2240,9 @@ def _after_model_install(av):
     brain._bump()  # 人柄・会話の記憶が替わった（Gemini の会話を作り直す）
     _chat_sessions.clear()
 
-models.init(base_dir=BASE_DIR, learn_active=lambda: learn.state().get("active"), after_install=_after_model_install,
+models.init(base_dir=DATA_DIR, learn_active=lambda: learn.state().get("active"), after_install=_after_model_install,
             push_face=avatar_pack.push_copy, upload_voice=upload_vc_model, colab_url=fetch_latest_colab_url,
-            face_img=FACE_IMG_PATH, mannequin_img=os.path.join(MANNEQUIN_DIR, "mannequin.jpg"), static_dir=STATIC_DIR,
+            face_img=FACE_IMG_PATH, mannequin_img=os.path.join(MANNEQUIN_DIR, "mannequin.jpg"), static_dir=AV_STATIC,
             sync_idle=lambda: sync_idle_video(),
             voice_on_gpu=lambda: colab_vc_ready and colab_vc_model_id == local_vc_id() and os.path.exists(VC_MODEL_PATH),
             preload=lambda: start_preload())

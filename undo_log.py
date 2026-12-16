@@ -10,7 +10,8 @@ import os
 import threading
 import time
 
-LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "voice_data", "undo_log.json")
+import paths
+LOG = os.path.join(paths.VOICE_DATA, "undo_log.json")
 KEEP = 30
 _lock = threading.Lock()
 
