@@ -405,7 +405,7 @@
   <div class="set-row"><span style="flex:1">書き出したファイルから一覧に足す</span><button class="pill-btn" onclick="pickImport()">選ぶ</button></div>
   <div class="set-note" id="importState"></div>
   <input type="file" id="importInput" accept=".zip" style="display:none" onchange="checkImport(this)">
-  <div class="set-sec">話している人（いずれカメラで見分けます）</div>
+  <div class="set-sec">話している人（カメラで見分けます。違うときはここで選び直すと、その顔を覚えます）</div>
   <div class="set-row"><select id="speakerSelect" onchange="saveSpeaker(this.value)"></select></div>
   <div class="set-sec">GPU（口パク・学習した声）</div>
   <div class="set-row"><span id="gpuText" style="flex:1;color:var(--text2)">確かめています...</span>
@@ -1266,8 +1266,77 @@
     textInput.value = "";
     updateTyping();
     await waitIdle();  // あいさつや質問を話している途中なら、話し終わってから送る
+    const look_id = await eyeForChat();  // しばらく話していなかったら、誰が話しかけたか見る
     // 2026-12-15: ホームでは姿・声・人柄を変えない（直しは 学習 の画面で）。会話は話している人の記憶になる
-    await runTurn({ message: text, mode: "chat" });
+    await runTurn({ message: text, mode: "chat", look_id });
+    eyeCheckStranger();
+  }
+
+  // ====================================================
+  // アバターの目（2026-12-16 山田さん: 人と話すときと同じに。目は要るときだけ開ける、顔は記憶なので覚えてよい）
+  // あいさつの前と、しばらく（3分）話していなかった後に、カメラを一瞬だけ点けて1コマ撮り、すぐ消す。
+  // 誰かは手元で見分け（トークンを使わない）、話している人を自動で選ぶ。Gemini に顔を見せるのは
+  // あいさつ・人が替わった・初めての人 のときだけ（1枚 256 トークン）。初めての人には はじめまして と名前を聞く
+  // ====================================================
+  const EYE = { id: "", state: "", lastTurn: 0 };
+  const EYE_IDLE_MS = 3 * 60 * 1000;
+  async function glance() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return null;
+    let stream = null;
+    try {
+      const p = navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+      stream = await Promise.race([p, new Promise(r => setTimeout(() => r(null), 4000))]);
+      if (!stream) { p.then(s => s.getTracks().forEach(t => t.stop())).catch(() => {}); return null; }  // 遅れて開いたら閉じる
+      const v = document.createElement("video");
+      v.muted = true; v.playsInline = true; v.srcObject = stream;
+      await v.play();
+      await new Promise(r => setTimeout(r, 400));  // 明るさが合うまで少し待つ
+      const c = document.createElement("canvas");
+      c.width = v.videoWidth; c.height = v.videoHeight;
+      c.getContext("2d").drawImage(v, 0, 0);
+      stream.getTracks().forEach(t => t.stop()); stream = null;  // 撮ったらすぐ目を閉じる
+      const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.9));
+      const fd = new FormData();
+      fd.append("image", blob, "look.jpg");
+      const r = await fetch("/api/look", { method: "POST", body: fd });
+      return r.ok ? await r.json() : null;
+    } catch (e) { return null; }  // カメラがない・使えない: 今まで通り選んである人で話す
+    finally { if (stream) stream.getTracks().forEach(t => t.stop()); }
+  }
+  async function eyeSelect(pid) {
+    const sel = document.getElementById("speakerSelect");
+    if (![...sel.options].some(o => o.value === pid)) await loadSpeakers();
+    sel.value = pid;
+    try { localStorage.setItem("speakerId", pid); } catch (e) {}
+  }
+  async function applyLook(r) {
+    if (!r) return;
+    EYE.id = r.look_id; EYE.state = r.state;
+    if (r.state === "known" && r.pid) await eyeSelect(r.pid);
+    else if (r.state === "stranger") document.getElementById("speakerSelect").value = "guest";  // 名前が分かるまでは記憶しない
+    // unsure（どちらとも言えない）・none（顔が映っていない）は、選んである人のまま
+  }
+  async function eyeForChat() {
+    if (EYE.state === "stranger") {  // 初めての人: 名前が分かるまで、同じ目の結果を付けて送る（サーバーが答えから名前を探す）
+      if (await eyeCheckStranger()) return "";
+      return EYE.id;
+    }
+    if (Date.now() - EYE.lastTurn < EYE_IDLE_MS) return "";
+    const before = document.getElementById("speakerSelect").value;
+    const r = await glance();
+    if (!r) return "";
+    await applyLook(r);
+    if (r.state === "stranger") return r.look_id;
+    if (r.state === "known" && r.pid !== before) return r.look_id;  // 人が替わった: 顔を見せる
+    return "";  // 同じ人・分からない: Gemini には見せない（トークンを使わない）
+  }
+  async function eyeCheckStranger() {
+    if (EYE.state !== "stranger" || !EYE.id) return false;
+    try {
+      const r = await (await fetch("/api/look/" + EYE.id)).json();
+      if (r.state === "known" && r.pid) { EYE.state = "known"; await eyeSelect(r.pid); return true; }
+    } catch (e) {}
+    return false;
   }
 
   // 1回分の話す処理。mode: chat = いつもの会話、greet = 開いたときのあいさつ、say = 決まった文（質問）をそのまま読む
@@ -1373,6 +1442,7 @@
       notice(`⚠️ うまくつながりませんでした（${err.message}）`, 6000);  // 会話を止める窓（alert）は出さない
     } finally {
       clearInterval(progressInterval);
+      EYE.lastTurn = Date.now();
       if (gen !== turnGen) return;  // さえぎられた返事: 片付けは cutTalk が済ませた（次の返事の状態を変えない）
       if (opts.fallbackText && SUB.show && (failed || !SUB.text)) SUB.text = opts.fallbackText;  // 話し終えたら全部出る
       turnBusy = false;
@@ -1686,7 +1756,12 @@
     greeted = true;
     document.removeEventListener("pointerdown", greet, true);
     document.removeEventListener("keydown", greet, true);
-    setTimeout(() => runTurn({ message: "", mode: "greet" }, { quiet: true }), 50);
+    ensureAudioCtx();  // 画面に触れた今のうちに音を出せるようにする（カメラを待っている間に触れた扱いが切れる）
+    setTimeout(async () => {
+      const r = await glance();  // 会いに来た人を見る（初めての人なら はじめまして）
+      await applyLook(r);
+      runTurn({ message: "", mode: "greet", look_id: r ? r.look_id : "" }, { quiet: true });
+    }, 50);
   }
   setTimeout(() => {
     const ctx = ensureAudioCtx();
@@ -2264,6 +2339,12 @@
   }
   function saveSpeaker(id) {
     try { localStorage.setItem("speakerId", id); } catch (e) {}
+    // 目で見分けた人が違っていた: 最後に見た顔を、選び直した人の顔として覚える
+    if (EYE.id && id !== "guest" && Date.now() - EYE.lastTurn < EYE_IDLE_MS) {
+      fetch(`/api/look/${EYE.id}/assign`, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pid: id }) }).catch(() => {});
+      EYE.state = "known";
+    }
   }
   loadSpeakers();
 

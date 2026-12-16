@@ -524,6 +524,30 @@ def upsert_person(person):
     return pid, cur
 
 
+def remember_face(pid, feat):
+    """カメラで見た顔の特徴をその人に足す（face_id.add_face。写真は残さない）。2026-12-16"""
+    import face_id
+    with _lock:
+        people = list_people()
+        if pid not in people or not face_id.add_face(people[pid], feat):
+            return False
+        _write(PEOPLE_PATH, people)
+    return True
+
+
+def find_person_by_name(name):
+    """名前か呼び方が同じ家族の id（初めて見た顔が、もう登録してある家族だったとき）"""
+    n = (name or "").replace(" ", "").replace("　", "")
+    if not n:
+        return None
+    for pid, p in list_people().items():
+        for key in ("name", "call_name"):
+            v = (p.get(key) or "").replace(" ", "").replace("　", "")
+            if v and (v == n or (min(len(v), len(n)) >= 2 and (v.endswith(n) or n.endswith(v)))):  # 山田勇成 と 勇成
+                return pid
+    return None
+
+
 def delete_person(pid):
     people = list_people()
     people.pop(pid, None)

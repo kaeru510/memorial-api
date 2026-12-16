@@ -201,13 +201,22 @@ except Exception as _e:
 def live_system_instruction(person_id):
     return brain.build_system_instruction(LIVE_INSTRUCTION, person_id)
 
-def greet_message(person_id):
-    """開いたときのあいさつを頼む文（相手には見せない）"""
+SEE_NOTE = ("添えた画像は、いま目の前にいる相手の顔です。表情や様子（眠そう・疲れていそう・うれしそう・髪型が変わった など）に"
+            "気づいたら、自然にひとことふれてもかまいません（決めつけず、気になったときだけ）。"
+            "画像や写真という言葉は使わず、目の前で見ているように話してください。")
+
+def greet_message(person_id, look=None):
+    """開いたときのあいさつを頼む文（相手には見せない）。look = アバターの目で見た結果（初めての人なら はじめまして）"""
+    see = SEE_NOTE if look and look.get("crop") else ""
+    if look and look["state"] == "stranger":
+        return ("（初めて見る人が、いま会いに来てくれました。あなたから先に、はじめましてと短く自己紹介して、"
+                f"相手の名前を聞いてください。{see}この括弧の中の文には触れないでください）")
     person = brain.list_people().get(person_id) or {}
     call = person.get("call_name") or person.get("name") or ""
     who = f"{call}が" if call else "相手が"
     return (f"（{who}いま会いに来てくれました。あなたから先に、短くあいさつして、ひとこと話しかけてください。"
-            "この括弧の中の文には触れないでください）")
+            f"{see}この括弧の中の文には触れないでください）")
+
 
 def one_off_chat(person_id):
     """あいさつ用。いつもの会話と同じ人物設定と記録で作るが、この1回は会話の記録に残さない"""
@@ -443,6 +452,112 @@ def verify_credentials(credentials: HTTPBasicCredentials = Depends(security)):
 
 app = FastAPI(title="LipSync AI Chat API", dependencies=[Depends(verify_credentials)])
 
+# ====================================================
+# アバターの目（2026-12-16 山田さん: 人と話すときと同じに。目は要るときだけ開ける、顔は記憶なので覚えてよい）
+# 画面があいさつの前と、しばらく話していなかった後にカメラで1コマ撮って /api/look に送る。
+# 誰かは手元で見分け（face_id、トークンを使わない）、Gemini には あいさつ・人が替わった・初めての人 のときだけ顔を1回見せる。
+# 初めての人は、アバターが名前を聞き、答えから家族に登録して顔を覚える（登録済みの家族の名前なら、その人に顔を足す）
+# ====================================================
+import face_id
+LOOKS = {}  # look_id -> {"state", "pid", "score", "feat", "crop", "used", "tries", "t"}
+LOOKS_LOCK = threading.Lock()
+LOOK_KEEP_SEC = 30 * 60
+STRANGER_TRIES = 3  # 名前が聞き取れるまで、初めての人の答えを見る回数
+
+def _person_brief(pid):
+    p = brain.list_people().get(pid) or {}
+    return {"pid": pid, "name": p.get("name", ""), "relation": p.get("relation", "")} if pid else {"pid": None}
+
+@app.post("/api/look")
+def api_look(image: UploadFile = File(...)):
+    t = time.time()
+    r = face_id.look(image.file.read(), brain.list_people())
+    if r["state"] == "known":
+        brain.remember_face(r["pid"], r["feat"])  # 見え方が変わっていれば、その顔も覚える
+    look_id = secrets.token_hex(6)
+    with LOOKS_LOCK:
+        for k in [k for k, v in LOOKS.items() if t - v["t"] > LOOK_KEEP_SEC]:
+            LOOKS.pop(k, None)
+        LOOKS[look_id] = {**r, "used": False, "tries": 0, "t": t}
+    print(f"👀 見た: {r['state']} {r.get('pid') or ''} 近さ {r.get('score', '-')}（{time.time() - t:.2f}秒）")
+    return {"look_id": look_id, "state": r["state"], "score": r.get("score"), **_person_brief(r.get("pid"))}
+
+@app.get("/api/look/{look_id}")
+def api_look_state(look_id: str):
+    with LOOKS_LOCK:
+        lk = LOOKS.get(look_id)
+    if not lk:
+        raise HTTPException(404, "見た記録がありません")
+    return {"state": lk["state"], **_person_brief(lk.get("pid"))}
+
+class LookAssignRequest(BaseModel):
+    pid: str
+
+@app.post("/api/look/{look_id}/assign")
+def api_look_assign(look_id: str, req: LookAssignRequest):
+    """見分けが違ったとき、設定で選び直した人の顔として覚える"""
+    with LOOKS_LOCK:
+        lk = LOOKS.get(look_id)
+    if not lk or "feat" not in lk or req.pid not in brain.list_people():
+        return {"ok": False}
+    brain.remember_face(req.pid, lk["feat"])
+    with LOOKS_LOCK:
+        lk.update(state="known", pid=req.pid)
+    print(f"👀 選び直し: この顔を {req.pid} として覚えた")
+    return {"ok": True}
+
+NAME_PROMPT = ("アバター（亡くなった人の人格）が、初めて会った人に はじめまして と名前を聞きました。次は相手が話した言葉です。\n"
+               "相手が自分の名前を言っていれば、名前・亡くなった人から見た続柄（孫・娘・友人 など。言っていなければ空）・"
+               "呼んでほしい呼び方（言っていなければ空）を取り出して、JSON だけで答えてください。名前を言っていなければ name は空。\n"
+               '形: {"name": "", "relation": "", "call_name": ""}\n相手の言葉: ')
+
+def _register_stranger(look_id, text):
+    """初めての人の答えから名前を取り出し、家族に登録して顔を覚える（裏で。Gemini を1回だけ使う）"""
+    try:
+        r = gemini_client.models.generate_content(
+            model=GEMINI_MODEL, contents=NAME_PROMPT + text,
+            config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0))
+        d = json.loads(r.text or "{}")
+        name = (d.get("name") or "").strip()
+        if not name:
+            return
+        with LOOKS_LOCK:
+            lk = LOOKS.get(look_id)
+        if not lk or lk["state"] != "stranger":
+            return
+        pid = brain.find_person_by_name(name)
+        if not pid:
+            pid, _ = brain.upsert_person({"name": name, "relation": (d.get("relation") or "").strip(),
+                                          "call_name": (d.get("call_name") or "").strip()})
+        brain.remember_face(pid, lk["feat"])
+        with LOOKS_LOCK:
+            lk.update(state="known", pid=pid)
+        print(f"👀 初めての人を覚えた: {name}（{pid}）")
+    except Exception as e:
+        print(f"⚠️ 初めての人の名前を取り出せませんでした: {e}")
+
+def look_for_turn(req):
+    """この返事で使う目の結果: (look, Gemini に見せる顔 jpeg か None, 頼む文の前に付ける括弧の文)。
+    顔を見せるのは1回だけ。初めての人には、名前が分かるまで、名前を聞いたことを伝える"""
+    with LOOKS_LOCK:
+        lk = LOOKS.get(req.look_id) if req.look_id else None
+        if not lk:
+            return None, None, ""
+        image = lk.get("crop") if not lk["used"] else None
+        lk["used"] = True
+        stranger = lk["state"] == "stranger" and req.mode == "chat" and lk["tries"] < STRANGER_TRIES
+        if stranger:
+            lk["tries"] += 1
+    note = ""
+    if stranger:
+        threading.Thread(target=_register_stranger, args=(req.look_id, req.message), daemon=True).start()
+        note = ("この相手とは初めて会いました。あなたは さっき はじめまして と自己紹介して名前を聞いています。"
+                "名前を教えてもらえたら、その名前で呼んで、うれしく迎えてください。")
+    if image and req.mode == "chat":
+        note += SEE_NOTE
+    return lk, image, (f"（{note}この括弧の中の文には触れないでください）\n" if note else "")
+
+
 os.makedirs(STATIC_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -655,6 +770,7 @@ class ChatStreamRequest(BaseModel):
     # greet と say は会話の記録に残さない（2026-12-13 企画書: 開くと話しかける・インタビューはアバターが声で質問する）
     mode: str = "chat"
     turn_key: str = ""  # この返事の名札（画面が付ける）。さえぎられたら /api/turn_cut がこの名札で知らせる
+    look_id: str = ""  # アバターの目で見た結果（/api/look）。あいさつ・人が替わった・初めての人 のときだけ画面が付ける
 
 # ====================================================
 # さえぎり（2026-12-15）: 声で話すの途中で本人が話し始めたら、画面がアバターを止め、実際に話したところまでを知らせる。
@@ -1014,7 +1130,8 @@ def live_vc_stream(req, person_id, t_send, turn=None):
     emotion_future = emotion_executor.submit(lambda: "happy") if req.mode == "greet" else \
         emotion_executor.submit(classify_emotion, req.message)
     sysinst = live_system_instruction(person_id)
-    message = greet_message(person_id) if req.mode == "greet" else req.message
+    look, image, note = look_for_turn(req)
+    message = greet_message(person_id, look) if req.mode == "greet" else note + req.message
     state = {"emotion": None, "jobs": [], "reply_text": "", "info": {}, "error": None, "done": False}
     cond = threading.Condition()
     if turn is not None:
@@ -1025,7 +1142,7 @@ def live_vc_stream(req, person_id, t_send, turn=None):
         """Live の声を受け取り、かたまりができるたびに 声変換→口パク を依頼する（送る側とは別スレッド）"""
         try:
             history = [(r, EMOTION_TAG.sub("", t)) for r, t in brain.recent_history(person_id)]  # 感情タグは読ませない
-            for kind, a, b in live.reply(sysinst, history, message):
+            for kind, a, b in live.reply(sysinst, history, message, image):
                 if turn_is_cut(turn):
                     with cond:
                         for job in state["jobs"]:
@@ -1178,12 +1295,14 @@ def chat_stream(req: ChatStreamRequest):
         turn = turn_open(req.turn_key)
         finished = False
         try:
+            look, image, note = look_for_turn(req) if req.mode != "say" else (None, None, "")
+            seen = [types.Part.from_bytes(data=image, mime_type="image/jpeg")] if image else []
             if req.mode == "say":
                 segs = say_segments(req.message)
             elif req.mode == "greet":
-                segs = iter_reply_segments(greet_message(person_id), one_off_chat(person_id))
+                segs = iter_reply_segments([greet_message(person_id, look)] + seen, one_off_chat(person_id))
             else:
-                segs = iter_reply_segments(req.message, get_chat(person_id))
+                segs = iter_reply_segments([note + req.message] + seen if (note or seen) else req.message, get_chat(person_id))
             for i, (emotion, seg) in enumerate(segs):
                 reply_emotion = reply_emotion or normalize_emotion(emotion)
                 emotion = reply_emotion
@@ -1769,7 +1888,9 @@ def api_progress():
 
 @app.get("/api/people")
 def api_people():
-    return brain.list_people()
+    # 顔の特徴（数の並び）は画面に送らない。覚えている顔の数だけ
+    return {pid: {**{k: v for k, v in p.items() if k != "faces"}, "faces_n": len(p.get("faces") or [])}
+            for pid, p in brain.list_people().items()}
 
 @app.post("/api/people")
 def api_upsert_person(req: PersonRequest):

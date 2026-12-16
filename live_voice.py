@@ -12,7 +12,7 @@ live_voice.py - Gemini 4 Live で声の返事を受け取り、口パク用の�
 
 使い方:
   lv = LiveVoice(genai_client)
-  for kind, a, b in lv.reply(system_instruction, history, message):
+  for kind, a, b in lv.reply(system_instruction, history, message, image=None):  # image = 相手の顔の jpeg（なくてよい）
       kind == "seg"  → a = {"wav": 直前の声＋かたまり＋はみ出しの wav（24kHz）, "ctx_sec": 直前の声の長さ, "la_sec": はみ出しの長さ,
                             "dur": かたまりの長さ}, b = その間の文字起こし
       kind == "done" → a = 返事全体の文字起こし
@@ -117,8 +117,11 @@ class LiveVoice:
         self.last_connect_sec = None
 
     def _config(self, system_instruction):
+        # 画像（アバターの目で見た顔）は中くらいの細かさで受け取る: 1枚 256 トークン（細かいと約1,060）。
+        # 低い細かさ（64）でも髪型には気づいたが、眠そうな顔のような小さな違いを読むため中くらいに（2026-12-16）
         return types.LiveConnectConfig(response_modalities=["AUDIO"], system_instruction=system_instruction,
-                                       output_audio_transcription={})
+                                       output_audio_transcription={},
+                                       media_resolution=types.MediaResolution.MEDIA_RESOLUTION_MEDIUM)
 
     async def _open(self, system_instruction):
         t = time.time()
@@ -156,10 +159,13 @@ class LiveVoice:
         cm, s = await self._open(system_instruction)
         return cm, s, False
 
-    async def _reply(self, system_instruction, history, message, q):
+    async def _reply(self, system_instruction, history, message, q, image=None):
         t0 = time.time()
         turns = [types.Content(role=r, parts=[types.Part(text=t)]) for r, t in history]
-        turns.append(types.Content(role="user", parts=[types.Part(text=message)]))
+        parts = [types.Part(text=message)]
+        if image:  # 目で見た相手の顔（jpeg）。あいさつのときと、話している人が替わったときだけ
+            parts.append(types.Part(inline_data=types.Blob(mime_type="image/jpeg", data=image)))
+        turns.append(types.Content(role="user", parts=parts))
         for attempt in range(2):
             cm, s, reused = await self._take_session(system_instruction)
             t_conn = time.time() - t0
@@ -198,9 +204,9 @@ class LiveVoice:
                 await self._close(cm)
         await self._prewarm(system_instruction)
 
-    def reply(self, system_instruction, history, message):
+    def reply(self, system_instruction, history, message, image=None):
         q = queue.Queue()
-        asyncio.run_coroutine_threadsafe(self._reply(system_instruction, history, message, q), self.loop)
+        asyncio.run_coroutine_threadsafe(self._reply(system_instruction, history, message, q, image), self.loop)
         while True:
             item = q.get(timeout=60)
             yield item
