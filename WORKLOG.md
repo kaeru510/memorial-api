@@ -296,4 +296,4 @@
 - モデルの受け取り(/api/models/receive)は、Tailscale を通ってきたら断る(この PC の中からだけ)。
 - 試験: 生成・おじいちゃんの各道、合言葉ちがい→正しい→cookie で画面・待機動画、6回目で 429・別の所は入れる、Tailscale 経由の Basic は断る。
 - QR コードと渡す紙: C:\dev\grandpa\家族に渡す\(QRコード.png・渡す紙.png。合言葉は紙に書かない)。URL は今の Tailscale と同じ https://desktop-nqt1b80.tail14f17f.ts.net:8443/。
-- 残り: Tailscale Funnel で 8443 を公開する(山田さんの確認のあと)。
+- 12/17 山田さんの了承で公開: tailscale funnel --bg --https=8443 http://127.0.0.1:8001。外(公開の DNS 103.84.155.x 経由)から確かめた: / は合言葉のページへ、/docs・/openapi.json・待機動画・/api/people/・モデルの受け取りは 401、8000(443)は外から届かない。止めるとき: tailscale funnel --https=8443 off(Tailscale の中だけに戻る)。
