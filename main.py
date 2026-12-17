@@ -71,6 +71,9 @@ COLAB_GRADIO_URL = COLAB_FIXED_URL or "https://7e42be673fb0f0c312.gradio.live"
 gradio_client = None
 # ngrok 無料プランの警告ページを飛ばすヘッダー（ngrok 以外では無視される）
 TUNNEL_HEADERS = {"ngrok-skip-browser-warning": "true"}
+# GPU への依頼は1つの接続を使い回す。15秒おきの見回りも同じ接続を使うので、話しかけたときに温まっている
+# （新しく張ると、しばらくやり取りがなかった後は 0.47〜0.73秒、つないだままなら 0.2秒。2026-12-17）
+GPU_HTTP = requests.Session()
 
 # AivisSpeech 設定
 AIVIS_URL = "http://127.0.0.1:10101"
@@ -1054,7 +1057,7 @@ def poll_colab_tts():
             # 問い合わせもしない（消えた URL に聞くと時間切れまで最大5秒待ち、新しい URL に気づくのが遅れた。2026-12-17）
             if gpu_url_stale():
                 raise RuntimeError("前の GPU の URL")
-            res = requests.get(f"{url}/api/tts_status", headers=TUNNEL_HEADERS, timeout=5)
+            res = GPU_HTTP.get(f"{url}/api/tts_status", headers=TUNNEL_HEADERS, timeout=5)
             data = res.json() if res.ok else {}
             ready = bool(data.get("ready"))
             colab_turn_support = bool(data.get("turn_support"))
@@ -1275,7 +1278,7 @@ def render_segment_remote(index, text, clock, emotion="normal"):
     play_at = now + remote_sec_ema
     start_frame = clock_frame(clock, play_at)
     try:
-        res = requests.post(
+        res = GPU_HTTP.post(
             f"{fetch_latest_colab_url()}/api/generate_from_text",
             data={"text": text, "speaker": str(EMOTION_STYLE_IDS[emotion]), "emotion": emotion, "speed": "1.22",
                   "intonation": str(current_style_strength),
@@ -1319,6 +1322,14 @@ def mp4_audio_b64(mp4_bytes):
     except Exception:
         return None
 
+def vc_audio_to_wav_b64(data):
+    """GPU から届いた声（Ogg Vorbis）を画面に渡す wav（base64）に。動画に声が入っていないので、失敗したら区間ごと作り直す"""
+    import soundfile as sf
+    a, sr = sf.read(io.BytesIO(data), dtype="int16")
+    buf = io.BytesIO()
+    sf.write(buf, a, sr, format="WAV", subtype="PCM_16")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
 def render_segment_vc(index, seg, text, clock, emotion="normal"):
     """Live の声のかたまり → Colab で学習した声に変換 → 口パク動画。失敗したら、そのかたまりの文字起こしを今までの方式で"""
     global remote_sec_ema
@@ -1329,12 +1340,12 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
     tm["post"] = round(now - clock["t_send"], 3)
     tm["wav_bytes"] = len(seg["wav"])
     try:
-        res = requests.post(
+        res = GPU_HTTP.post(
             f"{fetch_latest_colab_url()}/api/generate_from_audio_vc",
             files={"audio": (f"seg_{index}.wav", seg["wav"], "audio/wav")},
             data={"start_frame": str(start_frame), "turn_id": clock["turn_id"], "seg_index": str(index),
                   "ctx_sec": f"{seg['ctx_sec']:.4f}", "la_sec": f"{seg['la_sec']:.4f}",
-                  "emotion": emotion, "ramp_in": str(ramp_for(index, emotion)), **idle_view(clock)},
+                  "emotion": emotion, "ramp_in": str(ramp_for(index, emotion)), "split_audio": "1", **idle_view(clock)},
             headers=TUNNEL_HEADERS, timeout=20)
         res.raise_for_status()
         elapsed = time.time() - now
@@ -1350,9 +1361,13 @@ def render_segment_vc(index, seg, text, clock, emotion="normal"):
             tm["colab"] = json.loads(res.headers.get("X-Timing", "{}"))
         except Exception:
             pass
-        audio_b64 = mp4_audio_b64(res.content)
+        vlen = res.headers.get("X-Video-Len")
+        if vlen is not None:  # 声のない動画＋変換した声（Ogg Vorbis）。動画と声を合わせる・取り出すの両方を省く（2026-12-17）
+            mp4, audio_b64 = res.content[:int(vlen)], vc_audio_to_wav_b64(res.content[int(vlen):])
+        else:  # 前の GPU（動画に声が入っている）
+            mp4, audio_b64 = res.content, mp4_audio_b64(res.content)
         tm["audio_out"] = round(time.time() - clock["t_send"], 3)
-        return res.content, audio_b64
+        return mp4, audio_b64
     except Exception as e:
         print(f"ℹ️ 声変換に失敗、今までの方式で合成: {e}")
         if text.strip():

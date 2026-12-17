@@ -476,8 +476,11 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
         la_sec: float = Form(0.0),
         idle_n: int = Form(0),
         idle_mode: str = Form(""),
+        split_audio: int = Form(0),
     ):
-        """Live の声のかたまり → 学習した声に変換 → 口パク動画。turn_id があれば区間順にコマ位置を連結。
+        """Live の声のかたまり → 学習した声に変換 → 口パク動画。
+        split_audio=1: 動画に声を入れず（ffmpeg で合わせるのに 0.2〜0.6秒）、声のない動画の後ろに変換した声（Ogg Vorbis。FLAC は大きくてトンネルで遅れた）を付けて返す。
+        PC は動画の中の声を取り出して画面に渡していたので、合わせる・取り出すの両方が要らなかった（2026-12-17）。turn_id があれば区間順にコマ位置を連結。
         口パクは変換前の Live の声（かたまりの部分）で作り、その間に声を変換して、最後に合わせる"""
         if not state["ready"]:
             raise HTTPException(status_code=503, detail=f"声変換は未準備: {state['detail']}")
@@ -549,6 +552,24 @@ def register(api_app, fast_process_pipeline, gpu_lock, get_turn_state, count_vid
             vc_sec = vc_future.result(timeout=30)
             tm["vc_wait"] = time.time() - t_w  # 口パクが終わってから変換を待った時間（0 なら変換のほうが早い）
             t_m = time.time()
+            if split_audio:
+                import soundfile as sf
+                from fastapi import Response
+                a, sr_vc = sf.read(vc_wav, dtype="int16")
+                fb = io.BytesIO()
+                sf.write(fb, a, sr_vc, format="OGG", subtype="VORBIS")
+                with open(video_mp4, "rb") as f:
+                    vid = f.read()
+                tm["ogg"] = time.time() - t_m
+                tm["total"] = time.time() - t0
+                tm["mp4_bytes"] = len(vid)
+                tm["audio_bytes"] = len(fb.getvalue())
+                print(f"⚡ [声変換→動画 完了] 変換 {vc_sec:.2f}秒 | 口パク {tm['lipsync']:.2f}秒（同時） | "
+                      f"合計 {tm['total']:.2f}秒 ({duration:.2f}秒の声、声は別)", flush=True)
+                return Response(content=vid + fb.getvalue(), media_type="application/octet-stream",
+                                headers={"X-Video-Len": str(len(vid)), "X-Audio-Duration": f"{duration:.3f}",
+                                         "X-VC-Sec": f"{vc_sec:.3f}",
+                                         "X-Timing": json.dumps({k: round(v, 3) for k, v in tm.items()})})
             mp4_path = mux(video_mp4, vc_wav, out_mp4)
             tm["mux"] = time.time() - t_m
             tm["total"] = time.time() - t0
