@@ -10,13 +10,14 @@
 import json
 import os
 import re
+import secrets
 import shutil
 import threading
 import time
 import uuid
 import zipfile
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -434,6 +435,60 @@ def api_import_face(token: str):
 class ImportConfirm(BaseModel):
     token: str
     name: str = ""
+
+
+@router.post("/api/models/receive")
+def api_receive(request: Request, file: UploadFile = File(...), name: str = Form("")):
+    """アバター生成のアプリから、作ったモデルを受け取って使う（2026-12-16 おじいちゃんのアプリ用。send_model.py が送る）。
+    合言葉（app.env の ADMIN_TOKEN）が合うときだけ。話すだけのアプリでも受け付ける（main.py の TALK_ONLY_BLOCK の例外）。
+    入れ替えるのは 顔・声・人柄 だけ。家族の登録と会話の記録・思い出は、このアプリのものを残す
+    （アバター生成での試験の会話を持ち込まない。家族の登録がまだなければ、送られてきたものを使う）。
+    新しいモデルとして一覧に足してから切り替えるので、前のモデルは一覧に残る"""
+    want = os.environ.get("ADMIN_TOKEN", "")
+    if not want or not secrets.compare_digest(request.headers.get("X-Admin-Token", ""), want):
+        raise HTTPException(403, "合言葉が違います")
+    os.makedirs(CFG["imports"], exist_ok=True)
+    path = os.path.join(CFG["imports"], time.strftime("%Y%m%d_%H%M%S_") + uuid.uuid4().hex[:6] + ".zip")
+    with open(path, "wb") as out:
+        shutil.copyfileobj(file.file, out, 1 << 20)
+    try:
+        try:
+            m = avatar_pack.check_zip(path)
+        except (RuntimeError, zipfile.BadZipFile) as e:
+            raise HTTPException(400, f"アバターのファイルとして読めません: {e}")
+        mine = ("persona/logs/", "persona/shared_memory.json", "persona/people.json")  # このアプリに残すもの
+        with _lock:
+            if CFG["learn_active"]():
+                raise HTTPException(409, "学習の画面を閉じてから送ってください")
+            ensure_library()
+            cur = current_id()
+            save_active(cur)
+            cur_slot = _dir(cur)
+            mid = _new_id()
+            slot = _dir(mid)
+            keep_people = os.path.exists(os.path.join(cur_slot, "persona", "people.json"))
+            with zipfile.ZipFile(path) as z:
+                for arc in m["files"]:
+                    if arc.startswith(mine) and not (arc == "persona/people.json" and not keep_people):
+                        continue
+                    dest = os.path.join(slot, *arc.split("/"))
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with z.open(arc) as src, open(dest, "wb") as out:
+                        shutil.copyfileobj(src, out, 1 << 20)
+            for arc in _slot_files(cur_slot):  # 家族の登録・会話の記録・思い出は今のモデルから
+                if arc.startswith(mine) and (arc != "persona/people.json" or keep_people):
+                    dest = os.path.join(slot, *arc.split("/"))
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    shutil.copy2(os.path.join(cur_slot, *arc.split("/")), dest)
+            _write(os.path.join(slot, "meta.json"), {"name": name.strip()[:40] or "送られてきたアバター",
+                                                      "created": time.strftime("%Y-%m-%d %H:%M:%S"), "from": m.get("created", "")})
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    print(f"📥 アバター生成からモデルを受け取りました: {name}（{mid}、家族の登録は{'このアプリのもの' if keep_people else '送られてきたもの'}）", flush=True)
+    return api_switch(SwitchRequest(id=mid))
 
 
 @router.post("/api/models/import/confirm")

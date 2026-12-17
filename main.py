@@ -626,7 +626,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # 話すだけ（おじいちゃんのアプリ）で受け付けない操作。会話・見分け・思い出・GPU を借りるのは使える（2026-12-16）
 TALK_ONLY_BLOCK = ("/api/avatar/", "/api/colab/stop", "/api/colab_url", "/api/learn/", "/api/models/", "/api/people/",
-                   "/api/persona", "/api/prep/", "/api/setup_emotions", "/api/stream/start", "/api/undo", "/api/voices/select",
+                   "/api/persona", "/api/prep/", "/api/send/", "/api/setup_emotions", "/api/stream/start", "/api/undo", "/api/voices/select",
                    "/upload_avatar")
 LAST_ACT = [time.time()]  # 最後に人が操作した時刻（GPU を自動で返すため。2026-12-16）
 
@@ -635,7 +635,7 @@ async def no_stale_pages(request, call_next):
     """画面（html・js）はブラウザに毎回確かめさせる（変わっていなければ 304 で中身は送らない）。
     アプリを直したあとも、ブラウザが前の画面を使い続けていた（2026-12-15 試験で見つけた）"""
     path = request.url.path
-    if paths.TALK_ONLY and request.method != "GET" and path.startswith(TALK_ONLY_BLOCK):
+    if paths.TALK_ONLY and request.method != "GET" and path.startswith(TALK_ONLY_BLOCK) and path != "/api/models/receive":  # 受け取りは合言葉で守る
         return JSONResponse({"detail": "このアプリでは使えません（話すだけ）"}, status_code=403)
     if request.method == "POST" and path not in ("/api/colab/start", "/api/colab/stop"):
         LAST_ACT[0] = time.time()  # 人が何かした（話す・学習・保存など。画面の定期の問い合わせは GET だけ）
@@ -2247,3 +2247,9 @@ models.init(base_dir=DATA_DIR, learn_active=lambda: learn.state().get("active"),
             voice_on_gpu=lambda: colab_vc_ready and colab_vc_model_id == local_vc_id() and os.path.exists(VC_MODEL_PATH),
             preload=lambda: start_preload())
 app.include_router(models.router)
+
+# 今のモデルを話すだけのアプリ（おじいちゃん）に送る（2026-12-16）
+import send_model
+send_model.init(model_name=lambda: models._meta(models.current_id()).get("name") or "アバター")
+if not paths.TALK_ONLY:
+    app.include_router(send_model.router)

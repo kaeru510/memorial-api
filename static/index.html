@@ -404,6 +404,11 @@
   <div class="set-row"><span>名前</span><input type="text" id="setName" maxlength="40"><button class="pill-btn" onclick="renameModel()">変える</button></div>
   <div class="set-row"><span style="flex:1">ファイルに書き出す（別の PC で使う・控えに）</span><button class="pill-btn" onclick="exportModel()">書き出す</button></div>
   <div class="set-note" id="exportState"></div>
+  <div id="sendBox" style="display:none">
+    <div class="set-sec">話すだけのアプリに送る（顔・声・人柄を入れ替える。家族と会話の記録は送り先のものを残す）</div>
+    <div id="sendRows"></div>
+    <div class="set-note" id="sendState"></div>
+  </div>
   <div class="set-sec">モデルを読み出す</div>
   <div class="set-row"><span style="flex:1">書き出したファイルから一覧に足す</span><button class="pill-btn" onclick="pickImport()">選ぶ</button></div>
   <div class="set-note" id="importState"></div>
@@ -2300,6 +2305,43 @@
     document.getElementById("setName").value = cur ? cur.name : "";
     openSheet("settingsSheet");
     loadGpu();
+    loadSendTargets();
+  }
+  // 今のモデルを話すだけのアプリ（おじいちゃん）に送る（2026-12-16、send_model.py）
+  async function loadSendTargets() {
+    try {
+      const r = await fetch("/api/send/targets");
+      if (!r.ok) return;
+      const d = await r.json();
+      document.getElementById("sendBox").style.display = d.targets.length ? "" : "none";
+      const rows = document.getElementById("sendRows");
+      rows.innerHTML = "";
+      for (const t of d.targets) {
+        const row = document.createElement("div");
+        row.className = "set-row";
+        const sp = document.createElement("span"); sp.style.flex = "1"; sp.textContent = `${t.name} のアプリ`;
+        const b = document.createElement("button"); b.className = "pill-btn"; b.textContent = "送る";
+        b.onclick = () => sendModel(t);
+        row.append(sp, b); rows.append(row);
+      }
+      document.getElementById("sendState").innerText = d.state === "idle" ? "" : d.detail;
+    } catch (e) {}
+  }
+  async function sendModel(t) {
+    const cur = MODELS.models.find(m => m.current);
+    if (!confirm(`今のモデル（${cur ? cur.name : ""}）を ${t.name} のアプリに送って使い始めますか？`)) return;
+    const st = document.getElementById("sendState");
+    try {
+      const r = await fetch("/api/send/" + encodeURIComponent(t.id), { method: "POST" });
+      if (!r.ok) throw new Error((await r.json()).detail || "送れませんでした");
+      for (;;) {
+        await new Promise(res => setTimeout(res, 1500));
+        const d = await (await fetch("/api/send/targets")).json();
+        st.innerText = d.detail || "";
+        if (d.state === "done") break;
+        if (d.state === "error") throw new Error(d.detail);
+      }
+    } catch (e) { st.innerText = "⚠️ " + e.message; }
   }
   async function renameModel() {
     const name = document.getElementById("setName").value.trim();
