@@ -22,8 +22,11 @@ if sys.platform == "win32":
         sys.stderr.reconfigure(encoding="utf-8")
     except Exception:
         pass
-from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form
-from fastapi.responses import FileResponse, StreamingResponse, HTMLResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, Form, Request
+from html import escape as html_escape
+from fastapi.responses import FileResponse, StreamingResponse, HTMLResponse, JSONResponse, RedirectResponse
+import hashlib
+import hmac
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
@@ -496,20 +499,50 @@ threading.Thread(target=warmup_aivis, daemon=True).start()
 # ====================================================
 # FastAPI アプリ初期化
 # ====================================================
-security = HTTPBasic()
+# 入り口の守り（2026-12-17 公開に向けて作り直し）: すべての道（画面・API・static・説明のページ）を下の auth_gate で守る。
+#   アバター生成（8000）: 今まで通り Basic 認証（ブラウザの窓に a と パスワード）
+#   話すだけのアプリ（おじいちゃん）: 合言葉のページ。1回入れると、そのスマホは1年覚える（家族が毎回打たなくてよい）。
+#     Basic 認証は この PC の中から直接来たときだけ（send_model・試験の道具）。Tailscale を通ってきたら合言葉だけ
+#   まちがいが続いたら、しばらく受け付けない（1つの所から15分に5回、全体で15分に30回）
+PUBLIC_LOGIN = paths.TALK_ONLY
+APP_NAME = os.environ.get("NAME") or "アバター"  # 合言葉のページの題（app.env の NAME）
+AUTH_COOKIE = "memorial_login"
+FAIL_MAX, FAIL_ALL_MAX, FAIL_WIN = 5, 30, 15 * 60
+_fails, _fails_all, _fail_lock = {}, [], threading.Lock()
 
-def verify_credentials(credentials: HTTPBasicCredentials = Depends(security)):
-    is_user_ok = secrets.compare_digest(credentials.username.encode("utf8"), ADMIN_USERNAME.encode("utf8"))
-    is_pass_ok = secrets.compare_digest(credentials.password.encode("utf8"), ADMIN_PASSWORD.encode("utf8"))
-    if not (is_user_ok and is_pass_ok):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="認証に失敗しました",
-            headers={"WWW-Authenticate": "Basic"},
-        )
-    return credentials.username
+def _cookie_value():
+    key = (ADMIN_PASSWORD + "|" + os.environ.get("ADMIN_TOKEN", "")).encode("utf-8")  # 合言葉を変えると、覚えたスマホも入り直し
+    return hmac.new(key, b"memorial-login-v1", hashlib.sha256).hexdigest()
 
-app = FastAPI(title="LipSync AI Chat API", dependencies=[Depends(verify_credentials)])
+def _basic_ok(header):
+    if not header or not header.lower().startswith("basic "):
+        return False
+    try:
+        user, _, pw = base64.b64decode(header[6:]).decode("utf-8").partition(":")
+    except Exception:
+        return False
+    return secrets.compare_digest(user.encode("utf-8"), ADMIN_USERNAME.encode("utf-8")) & \
+        secrets.compare_digest(pw.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8"))
+
+def _client_ip(request):
+    xff = request.headers.get("x-forwarded-for")  # Tailscale を通ると付く（元の相手）
+    return xff.split(",")[0].strip() if xff else (request.client.host if request.client else "?")
+
+def _locked(ip):
+    now = time.time()
+    with _fail_lock:
+        _fails[ip] = [t for t in _fails.get(ip, []) if now - t < FAIL_WIN]
+        _fails_all[:] = [t for t in _fails_all if now - t < FAIL_WIN]
+        return len(_fails[ip]) >= FAIL_MAX or len(_fails_all) >= FAIL_ALL_MAX
+
+def _failed(ip):
+    with _fail_lock:
+        _fails.setdefault(ip, []).append(time.time())
+        _fails_all.append(time.time())
+    print(f"🔒 合言葉・パスワードのまちがい（{ip}）")
+
+app = FastAPI(title="LipSync AI Chat API",
+              **({"docs_url": None, "redoc_url": None, "openapi_url": None} if PUBLIC_LOGIN else {}))
 
 # ====================================================
 # アバターの目（2026-12-16 山田さん: 人と話すときと同じに。目は要るときだけ開ける、顔は記憶なので覚えてよい）
@@ -688,6 +721,67 @@ async def no_stale_pages(request, call_next):
     res = await call_next(request)
     if path == "/" or path.endswith((".html", ".js", ".css")):
         res.headers["Cache-Control"] = "no-cache"
+    return res
+
+@app.middleware("http")
+async def auth_gate(request, call_next):
+    """すべての道の入り口（説明は PUBLIC_LOGIN の上）。後に足したこの関数がいちばん外側で動く"""
+    path = request.url.path
+    proxied = "x-forwarded-for" in request.headers
+    if PUBLIC_LOGIN:
+        if path == "/login":
+            return await call_next(request)
+        c = request.cookies.get(AUTH_COOKIE)
+        if c and secrets.compare_digest(c.encode("utf-8"), _cookie_value().encode("utf-8")):
+            if path == "/api/models/receive" and proxied:  # モデルの受け取りは この PC の中からだけ
+                return JSONResponse({"detail": "この PC の中からだけ受け付けます"}, status_code=403)
+            return await call_next(request)
+    header = request.headers.get("authorization")
+    if header and not (PUBLIC_LOGIN and proxied):
+        ip = _client_ip(request)
+        if _locked(ip):
+            return JSONResponse({"detail": "まちがいが続いたので、しばらく待ってください"}, status_code=429)
+        if _basic_ok(header):
+            return await call_next(request)
+        _failed(ip)
+    if PUBLIC_LOGIN:
+        if request.method == "GET" and (path == "/" or path.endswith(".html")):
+            return RedirectResponse("/login", status_code=303)
+        return JSONResponse({"detail": "合言葉が必要です"}, status_code=401)
+    return JSONResponse({"detail": "認証に失敗しました"}, status_code=401, headers={"WWW-Authenticate": "Basic"})
+
+LOGIN_HTML = """<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{name}</title>
+<style>body{{font-family:system-ui,sans-serif;background:#f6f3ee;color:#222;display:flex;min-height:100vh;margin:0;
+align-items:center;justify-content:center}}form{{background:#fff;padding:32px 24px;border-radius:16px;width:min(88vw,360px);
+box-shadow:0 2px 12px rgba(0,0,0,.08)}}h1{{font-size:22px;margin:0 0 20px}}label{{font-size:17px}}
+input{{width:100%;box-sizing:border-box;font-size:22px;padding:12px;margin:10px 0 18px;border:1px solid #bbb;border-radius:10px}}
+button{{width:100%;font-size:20px;padding:14px;border:0;border-radius:10px;background:#3a6ea5;color:#fff}}
+p{{color:#b33;font-size:16px;margin:0 0 12px}}</style></head><body>
+<form method="post" action="/login"><h1>{name}</h1>{msg}<label for="pw">合言葉</label>
+<input id="pw" name="pw" type="password" autocomplete="current-password" autofocus required>
+<button type="submit">入る</button></form></body></html>"""
+
+@app.get("/login")
+def login_page():
+    if not PUBLIC_LOGIN:
+        raise HTTPException(404)
+    return HTMLResponse(LOGIN_HTML.format(name=html_escape(APP_NAME), msg=""), headers={"Cache-Control": "no-store"})
+
+@app.post("/login")
+async def login_post(request: Request):
+    if not PUBLIC_LOGIN:
+        raise HTTPException(404)
+    ip = _client_ip(request)
+    if _locked(ip):
+        msg = "<p>まちがいが続いたので、15分ほど待ってから入れてください</p>"
+        return HTMLResponse(LOGIN_HTML.format(name=html_escape(APP_NAME), msg=msg), status_code=429)
+    pw = str((await request.form()).get("pw", ""))
+    if not secrets.compare_digest(pw.encode("utf-8"), ADMIN_PASSWORD.encode("utf-8")):
+        _failed(ip)
+        return HTMLResponse(LOGIN_HTML.format(name=html_escape(APP_NAME), msg="<p>合言葉がちがいます</p>"), status_code=401)
+    res = RedirectResponse("/", status_code=303)
+    res.set_cookie(AUTH_COOKIE, _cookie_value(), max_age=365 * 24 * 3600, httponly=True, secure=True, samesite="lax")
     return res
 
 class ChatRequest(BaseModel):
