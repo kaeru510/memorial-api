@@ -504,9 +504,12 @@ def build_emotion_loops(face_img_path, emotions=EMOTION_NAMES, progress=None):
             emotion_cache[emo] = {"frames": frames, "gpu": gpu}
         print(f"✅ 感情ループ [{emo}] 準備完了", flush=True)
 
-# 既存キャッシュがあれば展開
-reload_avatar_cache()
-load_emotion_caches()
+# 既存キャッシュがあれば展開。手元のアプリが起動のときに顔を送ってきた（avatar_boot.json がある）ときは、
+# 読み終わるまで立ち上げを止めないよう、あとで後ろで開く（boot_face。2026-12-17）
+BOOT_FACE = os.path.exists("/content/avatar_boot.json") and os.path.exists("/content/base_avatar_loop.mp4")
+if not BOOT_FACE:
+    reload_avatar_cache()
+    load_emotion_caches()
 
 # ==============================================================================
 # 4. アバター自動生成・切り替え関数 (setup_avatar)
@@ -953,7 +956,7 @@ if gpu_face_tensor is not None:
         warmup_pipeline()
     except Exception as e:
         print(f"⚠️ ウォームアップスキップ: {e}")
-else:
+elif not BOOT_FACE:  # 顔が来るのを待つとき（顔を起動のときにもらったときは boot_face の慣らしに含まれる）
     def warmup_audio():
         """顔がまだないときも、声の読み込みと口の形の計算の最初の1回（約20秒）だけは先に済ませておく。
         顔が届いてからの慣らしが短くなり、早く話し始められる（2026-12-17）"""
@@ -1220,6 +1223,22 @@ def api_avatar_file(name: str, offset: int = 0, size: int = 0):
         f.seek(offset)
         data = f.read(size)
     return Response(data, media_type="application/octet-stream", headers={"X-Total-Size": str(total)})
+
+@api_app.get("/api/numba_cache")
+def api_numba_cache():
+    """librosa などが初回に組み立てた結果（numba のキャッシュ）をまとめて渡す。Colab は毎回まっさらだが中身は同じなので、
+    手元のアプリが保存して次の起動で送れば、最初の口パクの準備（約30秒）が数秒になる（2026-12-17）"""
+    import glob, io, tarfile
+    from fastapi import HTTPException
+    from fastapi.responses import Response
+    if not lips_warm[0]:
+        raise HTTPException(status_code=409, detail="まだ組み立てていません")
+    files = glob.glob("/usr/local/lib/python3*/dist-packages/**/__pycache__/*.nb[ic]", recursive=True)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for f in files:
+            tar.add(f, arcname=f.lstrip("/"))
+    return Response(buf.getvalue(), media_type="application/gzip", headers={"X-Count": str(len(files))})
 
 @api_app.post("/api/avatar/restore")
 def api_avatar_restore(files: list[UploadFile] = File(...), presets: str = Form("")):
@@ -1869,6 +1888,30 @@ def sync_url_worker():
             break
         else:
             time.sleep(1)
+
+def boot_face():
+    """起動のときにもらった顔を、アプリの立ち上げと並べて開く → 慣らし → 表情を後ろで"""
+    t0 = time.time()
+    try:
+        boot = json.load(open("/content/avatar_boot.json", encoding="utf-8"))
+        emotion_presets.update({k: v for k, v in (boot.get("emotion_presets") or {}).items() if k in EMOTION_NAMES})
+        motion_settings.update({k: v for k, v in (boot.get("motion_settings") or {}).items() if k in ("eye_retargeting", "blink_eyes")})
+    except Exception as e:
+        print(f"⚠️ 顔の設定は読めませんでした: {e}", flush=True)
+    with gpu_lock:
+        ok = reload_avatar_cache()
+    if not ok:
+        for name in AVATAR_FILES:  # 残しておくと手元のアプリが「同じ顔がある」と思って送り直さない
+            if os.path.exists(f"/content/{name}"):
+                os.remove(f"/content/{name}")
+        print("⚠️ 起動のときにもらった顔を開けませんでした（手元のアプリが送り直します）", flush=True)
+        return
+    print(f"✅ 起動のときにもらった顔を開きました（{len(cached_frames)} コマ、{time.time() - t0:.0f}秒）", flush=True)
+    warmup_after_avatar()
+    load_emotion_caches_bg()
+
+if BOOT_FACE:
+    threading.Thread(target=boot_face, daemon=True).start()
 
 if os.environ.get("AIVIS_ON_COLAB", "1") == "1":
     threading.Thread(target=aivis_setup_worker, daemon=True).start()

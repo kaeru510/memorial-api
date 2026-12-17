@@ -311,7 +311,7 @@ _ntfy_cache = {"url": None, "checked": 0.0, "time": 0}
 def fetch_url_from_ntfy():
     """ntfy のチャンネルから、Colab が最後に投稿したトンネル URL を取得（20秒キャッシュ）"""
     # GPU の準備を待っている間は早く気づけるよう4秒（2026-12-17）
-    if _ntfy_cache["url"] and time.time() - _ntfy_cache["checked"] < (20 if colab_lips_ready else 4):
+    if _ntfy_cache["url"] and time.time() - _ntfy_cache["checked"] < (20 if colab_lips_ready else 2):
         return _ntfy_cache["url"]
     try:
         r = requests.get(f"https://ntfy.sh/{NTFY_TOPIC}/json", params={"poll": "1", "since": "12h"}, timeout=5)
@@ -1019,11 +1019,12 @@ def poll_colab_tts():
             pass
         try:
             url = fetch_latest_colab_url()
-            res = requests.get(f"{url}/api/tts_status", headers=TUNNEL_HEADERS, timeout=5)
-            data = res.json() if res.ok else {}
-            # GPU を借り直したときは、借りる前に届いた URL（返した GPU。消えきるまで少し動いている）を信じない（2026-12-17）
+            # GPU を借り直したときは、借りる前に届いた URL（返した GPU。消えきるまで少し動いている）を信じない。
+            # 問い合わせもしない（消えた URL に聞くと時間切れまで最大5秒待ち、新しい URL に気づくのが遅れた。2026-12-17）
             if gpu_url_stale():
                 raise RuntimeError("前の GPU の URL")
+            res = requests.get(f"{url}/api/tts_status", headers=TUNNEL_HEADERS, timeout=5)
+            data = res.json() if res.ok else {}
             ready = bool(data.get("ready"))
             colab_turn_support = bool(data.get("turn_support"))
             detail = data.get("detail", f"HTTP {res.status_code}")
@@ -1038,6 +1039,9 @@ def poll_colab_tts():
         if lips != colab_lips_ready:
             print(f"👄 口パク: {'使えます' if lips else '使えません'} ({time.strftime('%H:%M:%S')})", flush=True)
         colab_lips_ready = lips
+        if lips and url and _numba["url"] != url:
+            _numba["url"] = url
+            threading.Thread(target=fetch_numba_cache, args=(url,), daemon=True).start()
         if ready != colab_tts_ready or detail != last_detail:
             print(f"🗣️ Colab GPU 音声合成: {'使用中' if ready else '未使用'} ({detail}) {time.strftime('%H:%M:%S')}")
         colab_tts_ready, last_detail = ready, detail
@@ -1059,7 +1063,29 @@ def poll_colab_tts():
                 start_preload(url, delay=60)
         # GPU の準備を待っている間は3秒おき（15秒おきだと、立ち上がってから気づくまでに最大15秒×2 かかっていた。2026-12-17）
         waiting = colab_launch.state.get("state") in ("starting", "started") and not colab_lips_ready
-        time.sleep(3 if waiting else 15)
+        time.sleep(2 if waiting else 15)
+
+_numba = {"url": None}
+
+def fetch_numba_cache(url):
+    """GPU で librosa などが組み立てた結果を持ち帰っておく（次に借りたとき部品と一緒に送る。colab_launch）。
+    1週間たったら取り直す（Colab の中身が替わったとき用。替わっていても numba が組み立て直すだけ）"""
+    import colab_launch as _cl
+    path = _cl.numba_cache_path()
+    if os.path.exists(path) and time.time() - os.path.getmtime(path) < 7 * 86400:
+        return
+    try:
+        r = requests.get(f"{url}/api/numba_cache", headers=TUNNEL_HEADERS, timeout=120)
+        if not r.ok or len(r.content) < 100:
+            return
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(r.content)
+        os.replace(tmp, path)
+        print(f"💾 GPU の組み立て済みの結果を持ち帰りました（{r.headers.get('X-Count')} 個、{len(r.content) // 1024}KB）", flush=True)
+    except Exception as e:
+        print(f"ℹ️ GPU の組み立て済みの結果を持ち帰れませんでした: {e}", flush=True)
+
 
 def upload_vc_model(url):
     """学習した声のモデルと見本を Colab に送る（本人の声なので GitHub には置かず、ここから直接送る）"""

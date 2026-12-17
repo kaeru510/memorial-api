@@ -24,6 +24,20 @@ RUNTIME_ID = os.environ.get("COLAB_RUNTIME_ID", "memorial-app")
 ACCEL = os.environ.get("COLAB_ACCELERATOR", "T4")
 # Colab で動くファイル（手元の版を送る）
 COLAB_FILES = ["colab_server.py", "vc_live.py", "vc_service.py", "lp_stream.py"]
+# 手元の顔の写し（avatar_pack と同じ場所）。部品と一緒に最初に送り、GPU のアプリの立ち上げと並べて開いてもらう。
+# 立ち上がってから送ると約14秒＋慣らし約13秒 待っていた（2026-12-17）
+AVATAR_FILES = ["avatar.json", "base_avatar_loop.mp4", "base_avatar_cache.npz"] + [f"base_avatar_loop_{e}.mp4" for e in ("happy", "calm", "sad")]
+
+
+def numba_cache_path():
+    """GPU で librosa などが組み立てた結果（main.py が持ち帰る）。アバター生成とおじいちゃんで同じものを使う"""
+    import paths
+    return os.path.join(paths.SHARED, "numba_cache.tgz")
+
+
+def _avatar_dir():
+    import paths
+    return os.environ.get("AVATAR_COPY_DIR", os.path.join(paths.VOICE_DATA, "avatar_colab"))
 GCLOUD = os.path.expandvars(r"%LOCALAPPDATA%\Google\Cloud SDK\google-cloud-sdk\bin\gcloud.cmd")
 
 state = {"state": "idle", "detail": "", "runtime": None}
@@ -132,6 +146,13 @@ if not os.path.exists('/content/memorial-api'):
     subprocess.run('git clone -q https://github.com/kaeru510/memorial-api.git /content/memorial-api', shell=True, check=True)
 for f in FILES:
     shutil.copy(f'/content/up/{f}', f'/content/memorial-api/{f}')
+# librosa などの組み立て済みの結果（送ってあれば）。最初の口パクの準備が約30秒→数秒
+if os.path.exists('/content/up/numba_cache.tgz'):
+    subprocess.run('tar -xzf /content/up/numba_cache.tgz -C /', shell=True)
+# 手元の顔の写し（送ってあれば）。colab_server.py が立ち上げと並べて開く
+if os.path.exists('/content/up/avatar/avatar.json'):
+    for f in os.listdir('/content/up/avatar'):
+        shutil.copy(f'/content/up/avatar/{f}', '/content/avatar_boot.json' if f == 'avatar.json' else f'/content/{f}')
 subprocess.run('pkill -f colab_server.py; pkill -f vc_service.py', shell=True)
 # 大きな画像（1コマ 0.7MB）を片付けても OS にメモリが返らず、顔を替えるたびに約2GB ずつたまって
 # メモリ不足で止められていた（2026-12-14）。大きなかたまりは毎回 OS から借りて返す
@@ -148,15 +169,38 @@ def _start_worker(topic):
         lap = lambda what: print(f"⏱️ Colab の起動: {what} {time.time() - t0:.0f}秒", flush=True)  # どこに時間がかかるか（2026-12-17）
         if RUNTIME_ID not in _runtimes():
             state["fresh_since"] = time.time()  # この時より前に届いた URL は返した GPU のもの
-            call("create_runtime", {"runtimeId": RUNTIME_ID, "runtime": {"runtimeSpec": {
-                "accelerator": ACCEL, "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}})
+            for k in range(5):
+                try:
+                    call("create_runtime", {"runtimeId": RUNTIME_ID, "runtime": {"runtimeSpec": {
+                        "accelerator": ACCEL, "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}})
+                    break
+                except RuntimeError as e:
+                    # 返したばかりだと Colab の片付けが終わっておらず断られる（2026-12-17、40秒後に断られ1分後は通った）。
+                    # ほかのアプリが使っているときは待っても同じなので、すぐあきらめる
+                    if "Precondition" not in str(e) or k == 4 or [r for r in _runtimes() if r != RUNTIME_ID]:
+                        raise
+                    state["detail"] = "GPU を借りています（前の GPU の片付けを待っています）..."
+                    time.sleep(15)
             lap("GPU を借りた")
         state["runtime"] = RUNTIME_ID
         sid = call("create_session", {"parent": f"runtimes/{RUNTIME_ID}"})["name"]
         state["detail"] = "アプリの部品を送っています..."
         conn, made = call("get_runtime", {"name": f"runtimes/{RUNTIME_ID}"})["connectionInfo"], set()
-        for f in COLAB_FILES:
-            _upload(RUNTIME_ID, os.path.join(HERE, f), f"content/up/{f}", conn, made)
+        jobs = [(os.path.join(HERE, f), f"content/up/{f}") for f in COLAB_FILES]
+        if os.path.exists(numba_cache_path()):
+            jobs.append((numba_cache_path(), "content/up/numba_cache.tgz"))
+        ad = _avatar_dir()
+        if os.path.exists(os.path.join(ad, "avatar.json")) and os.path.exists(os.path.join(ad, "base_avatar_loop.mp4")):
+            jobs += [(os.path.join(ad, f), f"content/up/avatar/{f}") for f in AVATAR_FILES if os.path.exists(os.path.join(ad, f))]
+        # フォルダを先に作ってから、残りは同時に送る（1つずつだと9個で約14秒。2026-12-17）
+        _upload(RUNTIME_ID, *jobs[0], conn, made)
+        firsts = [j for j in jobs[1:] if j[1].startswith("content/up/avatar/")][:1]
+        for j in firsts:
+            _upload(RUNTIME_ID, *j, conn, made)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(6) as ex:
+            for fut in [ex.submit(_upload, RUNTIME_ID, l, r, conn, set(made)) for l, r in jobs[1:] if (l, r) not in firsts]:
+                fut.result()
         lap("部品を送った")
         code = f"FILES = {COLAB_FILES!r}\nTOPIC = {topic!r}\n" + START_CODE
         r = call("execute_code", {"session": sid, "code": code, "executionId": str(uuid.uuid4())})
