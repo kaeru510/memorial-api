@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import time
 
+T_BOOT = time.time()  # 立ち上げの各段階の時間を出す（2026-12-17）
 print("=" * 60)
 print("🚀 Wav2Lip + LivePortrait 高速アバターサーバー 起動シーケンス開始")
 print("=" * 60)
@@ -53,6 +54,98 @@ def cleanup_previous_run():
 
 cleanup_previous_run()
 
+# ==============================================================================
+# 0.5 トンネル（Cloudflare）はいちばん最初に張る。新しい URL がネットに広まるまで約30秒かかるので、
+#     部品の取得・モデルの読み込みの間に広まっておくようにする（2026-12-17。前は立ち上げのあとに張って30秒待っていた）
+# ==============================================================================
+import threading
+import re
+import requests
+
+def publish_url_to_ntfy(url, topic):
+    """トンネルの URL を ntfy の合言葉付きチャンネルに投稿（ローカルの main.py がここから最新 URL を受け取る）"""
+    try:
+        r = requests.post(f"https://ntfy.sh/{topic}", data=url.encode("utf-8"), timeout=10,
+                          headers={"Title": "memorial-api colab url", "Cache": "yes"})
+        return r.ok
+    except Exception as e:
+        print(f"⚠️ URL の投稿に失敗: {e}", flush=True)
+        return False
+
+
+def cloudflare_tunnel_worker(ntfy_topic=None):
+    """Cloudflare のクイックトンネル（無料・通信量上限なし）。URL は起動ごとに変わるので ntfy で受け渡す"""
+    print("📡 Cloudflare トンネルをセットアップ中...", flush=True)
+    cf_bin = "/usr/local/bin/cloudflared"
+    if not os.path.exists(cf_bin):
+        try:
+            subprocess.run(["curl", "-sL", "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", "-o", cf_bin], check=True)
+            subprocess.run(["chmod", "+x", cf_bin], check=True)
+        except Exception as e:
+            print(f"⚠️ cloudflared インストールスキップ: {e}")
+            return
+
+    # クイックトンネルは作りすぎると 429 で断られ、URL を出さずに終わる。また途中で切れることもある。
+    # そのときは少しあけて張り直し、新しい URL を ntfy で渡し直す（2026-12-12）
+    tries = 0
+    while True:
+        tries += 1
+        cf_url, tail = None, []
+        try:
+            proc = subprocess.Popen(
+                [cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:7860"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True
+            )
+            # 出力は最後まで読み続ける（読まずに放置すると出力がたまり cloudflared が止まる）
+            for line in proc.stdout:
+                tail = (tail + [line.rstrip()])[-5:]
+                if cf_url is None and "trycloudflare.com" in line:
+                    m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+                    if m:
+                        cf_url = m.group(0)
+                        tries = 0
+                        print("\n" + "=" * 60)
+                        print(f"⚡ 【Cloudflare トンネル起動完了】: {cf_url}")
+                        if ntfy_topic:
+                            def republish(p=proc, u=cf_url):
+                                # 新しい URL はネットに広まるまで少しかかる。広まる前にパソコンが見に行くと「ない」を覚えてしまい、
+                                # 約1分つながらなかった（2026-12-17）。外から見えるのを確かめてから渡す（アプリの立ち上げも待つので最大300秒）
+                                t0 = time.time()
+                                while time.time() - t0 < 300 and p.poll() is None:
+                                    try:
+                                        if requests.get(f"{u}/api/tts_status", timeout=5).status_code == 200:
+                                            break
+                                    except Exception:
+                                        pass
+                                    time.sleep(2)
+                                ok = publish_url_to_ntfy(u, ntfy_topic)
+                                print(f"（URL をパソコン側へ自動で受け渡しました。外から見えるまで {time.time() - t0:.0f}秒）" if ok
+                                      else "⚠️ URL の受け渡しに失敗しました", flush=True)
+                                # ntfy のメッセージは最大12時間保存されるため、長時間起動に備えて定期的に投稿し直す
+                                while p.poll() is None:
+                                    time.sleep(3 * 3600)
+                                    if p.poll() is None:
+                                        publish_url_to_ntfy(u, ntfy_topic)
+                            threading.Thread(target=republish, daemon=True).start()
+                        print("=" * 60 + "\n", flush=True)
+            proc.wait()
+        except Exception as e:
+            print(f"⚠️ Cloudflare 起動エラー: {e}")
+        wait = 60 if cf_url is None else 10
+        print(f"⚠️ Cloudflare トンネルが{'作れませんでした' if cf_url is None else '切れました'}（{tries}回目）。"
+              f"{wait}秒あけて張り直します。最後の出力: {' / '.join(tail)[-300:]}", flush=True)
+        if tries >= 30:
+            print("⚠️ Cloudflare トンネルを30回続けて作れませんでした。あきらめます", flush=True)
+            return
+        time.sleep(wait)
+
+
+EARLY_TUNNEL = os.environ.get("TUNNEL_MODE", "cloudflare").strip().lower() != "ngrok" and os.environ.get("NTFY_TOPIC", "").strip()
+if EARLY_TUNNEL:
+    threading.Thread(target=cloudflare_tunnel_worker, args=(EARLY_TUNNEL,), daemon=True).start()
+
 WAV2LIP_DIR = "/content/Wav2Lip"
 LIVEPORTRAIT_DIR = "/content/LivePortrait"
 DRIVE_DIR = "/content/drive/MyDrive/lipsync_avatar"
@@ -63,7 +156,7 @@ IDLE_VIDEO_PATH = os.path.join(MOTION_DIR, "idle.mp4")
 # ==============================================================================
 # 1. 環境チェック & Wav2Lip / LivePortrait のセットアップ
 # ==============================================================================
-print("⏳ [1/4] 環境のチェック中...")
+print(f"⏳ [1/4] 環境のチェック中...（{time.time() - T_BOOT:.0f}秒）", flush=True)
 
 # 取ってくるもの（部品・ライブラリ・重み）は同時に進める。1つずつだと約85秒かかっていた（2026-12-17）
 W2L_URL = "https://huggingface.co/camenduru/Wav2Lip/resolve/main/checkpoints/wav2lip_gan.pth"  # 公式と同じ 436MB
@@ -73,7 +166,7 @@ os.makedirs(DL_DIR, exist_ok=True)
 _bg = []
 
 def _bg_run(cmd):
-    _bg.append((cmd, subprocess.Popen(cmd)))
+    _bg.append((cmd, subprocess.Popen(cmd), time.time()))
 
 w2l_ckpt = f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth"
 sfd_dir = f"{WAV2LIP_DIR}/face_detection/detection/sfd"
@@ -88,12 +181,12 @@ if need_sfd:
     _bg_run(["wget", "-q", "-O", f"{DL_DIR}/s3fd.pth", SFD_URL])
 
 # (1) Wav2Lip の確認 / (2) LivePortrait の確認（未導入ならクローン）
-clones = []
+clones, PIP_PKGS = [], []
 if not os.path.exists(os.path.join(WAV2LIP_DIR, "audio.py")):
     print("📥 Wav2Lip をクローン中...")
     subprocess.run(["rm", "-rf", WAV2LIP_DIR], check=False)
     clones.append(subprocess.Popen(["git", "clone", "-q", "https://github.com/Rudrabha/Wav2Lip.git", WAV2LIP_DIR]))
-    _bg_run(["pip", "install", "gradio", "-q"])
+    PIP_PKGS.append("gradio")
 if not os.path.exists(os.path.join(LIVEPORTRAIT_DIR, "inference.py")):
     print("📥 LivePortrait をクローン中...")
     clones.append(subprocess.Popen(["git", "clone", "-q", "https://github.com/KwaiVGI/LivePortrait.git", LIVEPORTRAIT_DIR]))
@@ -107,9 +200,13 @@ try:
     import lmdb
 except ImportError:
     print("📥 LivePortrait 依存ライブラリ (onnx, onnxruntime, tyro, pykalman 等) をインストール中...")
-    _bg_run(["pip", "install",
-             "onnx", "onnxruntime-gpu", "onnxruntime", "tyro", "pykalman", "pyyaml",
-             "albumentations", "lmdb", "ffmpeg-python", "transformers", "-q"])
+    PIP_PKGS += ["onnx", "onnxruntime-gpu", "onnxruntime", "tyro", "pykalman", "pyyaml",
+                 "albumentations", "lmdb", "ffmpeg-python", "transformers"]
+
+if PIP_PKGS:
+    # pip だと約17秒かかって待っていた。uv なら数秒（2026-12-17）。uv が使えなければ今まで通り pip
+    _bg_run(["sh", "-c", "pip install -q uv && uv pip install --system -q " + " ".join(PIP_PKGS)
+             + " || pip install -q " + " ".join(PIP_PKGS)])
 
 for c in clones:
     if c.wait() != 0:
@@ -135,8 +232,9 @@ if not os.path.exists(target_weight):
         print("📥 Hugging Face から LivePortrait の重みをダウンロード中 (約1.5GB)...")
         try:
             from huggingface_hub import snapshot_download
+            # 動物の顔用（liveportrait_animals）は使わないので取らない（2026-12-17）
             snapshot_download(repo_id="KwaiVGI/LivePortrait", local_dir=os.path.join(LIVEPORTRAIT_DIR, "pretrained_weights"),
-                              max_workers=16)
+                              max_workers=16, allow_patterns=["insightface/*", "liveportrait/*"])
             print("✅ LivePortrait 重みダウンロード完了")
             # 次回高速化のために Google Drive にバックアップ（Drive がつながっていない＝ボタンで起動したときは、
             # ただのフォルダに 1.5GB を写すだけで無駄なのでしない。2026-12-17）
@@ -153,12 +251,16 @@ if not os.path.exists(target_weight):
 
 
 # (3) 自律モーション生成モジュール (procedural_motion) の準備
-print("✅ 自律モーション生成モジュール (procedural_motion) 準備完了（外部参照動画は不要です）")
+print(f"✅ 自律モーション生成モジュール (procedural_motion) 準備完了（外部参照動画は不要です）（{time.time() - T_BOOT:.0f}秒）", flush=True)
 
 # 同時に進めていたものを待つ
-for cmd, p in _bg:
-    if p.wait() != 0:
-        print(f"⚠️ 失敗しました: {' '.join(cmd[:3])}", flush=True)
+_done = {}
+while len(_done) < len(_bg):
+    for k, (cmd, p, t) in enumerate(_bg):
+        if k not in _done and p.poll() is not None:
+            _done[k] = time.time() - t
+            print(f"{'⚠️ 失敗' if p.returncode else '⏱️ 済み'}（{_done[k]:.0f}秒）: {' '.join(cmd)[:70]}", flush=True)
+    time.sleep(0.2)
 
 # (4) Drive からの初期ファイル復元（存在すれば利用）・取ってきた重みを置く
 os.makedirs(f"{WAV2LIP_DIR}/checkpoints", exist_ok=True)
@@ -192,7 +294,7 @@ if os.path.exists(sfd_file):
 # ==============================================================================
 # 2. ディレクトリ移動 & パス設定
 # ==============================================================================
-print("⚙️ [2/4] ディレクトリ移動 & ライブラリ設定...")
+print(f"⚙️ [2/4] ディレクトリ移動 & ライブラリ設定...（{time.time() - T_BOOT:.0f}秒）", flush=True)
 os.chdir(WAV2LIP_DIR)
 if WAV2LIP_DIR not in sys.path:
     sys.path.insert(0, WAV2LIP_DIR)
@@ -223,7 +325,7 @@ print(f"🖥️ 使用デバイス: {device}")
 # ==============================================================================
 # 3. モデル読み込み & キャッシュ展開
 # ==============================================================================
-print("🧠 [3/4] モデル読み込み中...")
+print(f"🧠 [3/4] モデル読み込み中...（{time.time() - T_BOOT:.0f}秒）", flush=True)
 CHECKPOINT_PATH = f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth"
 
 def load_wav2lip_model(path):
@@ -860,7 +962,7 @@ def _preload_streamer():
     except Exception as e:
         print(f"⚠️ 顔を動かすモデルの先読みをスキップ: {e}", flush=True)
 
-print("🚀 [4/4] Gradio サーバー起動中...")
+print(f"🚀 [4/4] Gradio サーバー起動中...（{time.time() - T_BOOT:.0f}秒）", flush=True)
 with gr.Blocks() as demo:
     # 1. 対話動画生成 API
     with gr.Row():
@@ -1667,85 +1769,6 @@ import subprocess
 import re
 import requests
 
-def publish_url_to_ntfy(url, topic):
-    """トンネルの URL を ntfy の合言葉付きチャンネルに投稿（ローカルの main.py がここから最新 URL を受け取る）"""
-    try:
-        r = requests.post(f"https://ntfy.sh/{topic}", data=url.encode("utf-8"), timeout=10,
-                          headers={"Title": "memorial-api colab url", "Cache": "yes"})
-        return r.ok
-    except Exception as e:
-        print(f"⚠️ URL の投稿に失敗: {e}", flush=True)
-        return False
-
-
-def cloudflare_tunnel_worker(ntfy_topic=None):
-    """Cloudflare のクイックトンネル（無料・通信量上限なし）。URL は起動ごとに変わるので ntfy で受け渡す"""
-    print("📡 Cloudflare トンネルをセットアップ中...", flush=True)
-    cf_bin = "/usr/local/bin/cloudflared"
-    if not os.path.exists(cf_bin):
-        try:
-            subprocess.run(["curl", "-sL", "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", "-o", cf_bin], check=True)
-            subprocess.run(["chmod", "+x", cf_bin], check=True)
-        except Exception as e:
-            print(f"⚠️ cloudflared インストールスキップ: {e}")
-            return
-
-    # クイックトンネルは作りすぎると 429 で断られ、URL を出さずに終わる。また途中で切れることもある。
-    # そのときは少しあけて張り直し、新しい URL を ntfy で渡し直す（2026-12-12）
-    tries = 0
-    while True:
-        tries += 1
-        cf_url, tail = None, []
-        try:
-            proc = subprocess.Popen(
-                [cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:7860"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True
-            )
-            # 出力は最後まで読み続ける（読まずに放置すると出力がたまり cloudflared が止まる）
-            for line in proc.stdout:
-                tail = (tail + [line.rstrip()])[-5:]
-                if cf_url is None and "trycloudflare.com" in line:
-                    m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-                    if m:
-                        cf_url = m.group(0)
-                        tries = 0
-                        print("\n" + "=" * 60)
-                        print(f"⚡ 【Cloudflare トンネル起動完了】: {cf_url}")
-                        if ntfy_topic:
-                            def republish(p=proc, u=cf_url):
-                                # 新しい URL はネットに広まるまで少しかかる。広まる前にパソコンが見に行くと「ない」を覚えてしまい、
-                                # 約1分つながらなかった（2026-12-17）。外から見えるのを確かめてから渡す（最大90秒）
-                                t0 = time.time()
-                                while time.time() - t0 < 90 and p.poll() is None:
-                                    try:
-                                        if requests.get(f"{u}/api/tts_status", timeout=5).status_code == 200:
-                                            break
-                                    except Exception:
-                                        pass
-                                    time.sleep(2)
-                                ok = publish_url_to_ntfy(u, ntfy_topic)
-                                print(f"（URL をパソコン側へ自動で受け渡しました。外から見えるまで {time.time() - t0:.0f}秒）" if ok
-                                      else "⚠️ URL の受け渡しに失敗しました", flush=True)
-                                # ntfy のメッセージは最大12時間保存されるため、長時間起動に備えて定期的に投稿し直す
-                                while p.poll() is None:
-                                    time.sleep(3 * 3600)
-                                    if p.poll() is None:
-                                        publish_url_to_ntfy(u, ntfy_topic)
-                            threading.Thread(target=republish, daemon=True).start()
-                        print("=" * 60 + "\n", flush=True)
-            proc.wait()
-        except Exception as e:
-            print(f"⚠️ Cloudflare 起動エラー: {e}")
-        wait = 60 if cf_url is None else 10
-        print(f"⚠️ Cloudflare トンネルが{'作れませんでした' if cf_url is None else '切れました'}（{tries}回目）。"
-              f"{wait}秒あけて張り直します。最後の出力: {' / '.join(tail)[-300:]}", flush=True)
-        if tries >= 30:
-            print("⚠️ Cloudflare トンネルを30回続けて作れませんでした。あきらめます", flush=True)
-            return
-        time.sleep(wait)
-
 def ngrok_tunnel_worker(authtoken, domain):
     """ngrok の固定ドメインでトンネルを張る（起動のたびにURLが変わらない）"""
     print(f"📡 ngrok 固定トンネルをセットアップ中: https://{domain}", flush=True)
@@ -1794,7 +1817,7 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip() or (
 USE_MOUNTED_APP = (TUNNEL_MODE == "ngrok" and NGROK_AUTHTOKEN and NGROK_DOMAIN) or bool(NTFY_TOPIC)
 if TUNNEL_MODE == "ngrok" and NGROK_AUTHTOKEN and NGROK_DOMAIN:
     threading.Thread(target=ngrok_tunnel_worker, args=(NGROK_AUTHTOKEN, NGROK_DOMAIN), daemon=True).start()
-else:
+elif not EARLY_TUNNEL:  # 最初に張っていなければ（ntfy の合言葉を ngrok の合鍵から作るとき）ここで張る
     threading.Thread(target=cloudflare_tunnel_worker, args=(NTFY_TOPIC or None,), daemon=True).start()
 
 def sync_url_worker():
