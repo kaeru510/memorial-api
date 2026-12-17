@@ -130,9 +130,12 @@ print('started')
 def _start_worker(topic):
     try:
         state.update(state="starting", detail="GPU を借りています...")
+        t0 = time.time()
+        lap = lambda what: print(f"⏱️ Colab の起動: {what} {time.time() - t0:.0f}秒", flush=True)  # どこに時間がかかるか（2026-12-17）
         if RUNTIME_ID not in _runtimes():
             call("create_runtime", {"runtimeId": RUNTIME_ID, "runtime": {"runtimeSpec": {
                 "accelerator": ACCEL, "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}})
+            lap("GPU を借りた")
         state["runtime"] = RUNTIME_ID
         sid = call("create_session", {"parent": f"runtimes/{RUNTIME_ID}"})["name"]
         state["detail"] = "アプリの部品を送っています..."
@@ -142,11 +145,16 @@ def _start_worker(topic):
         r = call("execute_code", {"session": sid, "code": code, "executionId": str(uuid.uuid4())})
         if "started" not in (r.get("stdout") or ""):
             raise RuntimeError(r.get("stderr") or r.get("executionError") or "起動の命令が通りませんでした")
+        lap("部品を送って本体を起動した")
         state.update(state="started", detail="起動しました。準備（モデルの読み込み）に5〜10分かかります", started_at=time.time(),
                      session=sid)
         _keepalive_start()
     except Exception as e:
-        state.update(state="error", detail=f"起動に失敗: {e}")
+        others = [r for r in _runtimes() if r != RUNTIME_ID] if "Precondition" in str(e) else []
+        if others:  # GPU は同時に1台だけ借りられる（2026-12-17、おじいちゃんのアプリが使っている間は借りられなかった）
+            state.update(state="error", detail=f"ほかのアプリが GPU を使っています（{'・'.join(others)}）。そちらが止まると使えます")
+        else:
+            state.update(state="error", detail=f"起動に失敗: {e}")
 
 
 _ka = {"thread": None}

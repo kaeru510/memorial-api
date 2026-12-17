@@ -910,6 +910,55 @@ def wav_duration(wav_bytes):
     with wave.open(io.BytesIO(wav_bytes)) as w:
         return w.getnframes() / w.getframerate()
 
+WAIT_NOTE = "あなたはいま目が覚めたばかりで、ちゃんと話せるようになるまで1〜2分かかります。"
+
+
+def wait_stream(req, person_id):
+    """GPU の準備ができる前に話しかけられたとき: アバター本人の口調で、少し待ってと言う（説明の窓は出さない）。
+    口は動かせないので、待機動画に声を重ねる。この1回は会話の記録に残さない（2026-12-17）"""
+    if req.mode == "greet":
+        ask = f"（相手がいま会いに来てくれました。{WAIT_NOTE}短くあいさつして、少しだけ待っていてほしいと伝えてください。この括弧の中の文には触れないでください）"
+    else:
+        ask = (f"（相手が「{req.message}」と話しかけてくれました。{WAIT_NOTE}少しだけ待っていてほしいと、ひとことで やさしく伝えてください。"
+               "この括弧の中の文には触れないでください）")
+    try:
+        segs = list(iter_reply_segments(ask, one_off_chat(person_id)))
+    except Exception as e:
+        print(f"⚠️ 待っての返事を作れませんでした: {e}")
+        segs = [("calm", "ちょっと待っててね。")]
+    print(f"⏳ GPU の準備中なので待ってと言う: {''.join(t for _, t in segs)}")
+    emotion = normalize_emotion(segs[0][0]) if segs else "calm"
+    t = req.idle_time
+    for i, (_, seg) in enumerate(segs):
+        try:
+            wav = synthesize_speech(seg, 30, SEG_SILENCE, SEG_SILENCE, EMOTION_STYLE_IDS[emotion], current_style_strength)
+            mp4 = idle_with_voice(wav, t)
+            t += wav_duration(wav)
+        except Exception as e:
+            traceback.print_exc()
+            yield json.dumps({"type": "error", "detail": f"{type(e).__name__}: {e}"}, ensure_ascii=False) + "\n"
+            return
+        yield json.dumps({"type": "segment", "index": i, "emotion": emotion, "text": seg,
+                          "video": base64.b64encode(mp4).decode("ascii")}) + "\n"
+    yield json.dumps({"type": "done"}) + "\n"
+
+
+def idle_with_voice(wav_bytes, start_sec):
+    """待機動画の start_sec からに声を重ねた mp4（口は動かない）"""
+    idle = os.path.join(AV_STATIC, "avatar_idle.mp4")
+    wav_path = os.path.join(DATA_DIR, "wait.wav")
+    out = os.path.join(DATA_DIR, "wait.mp4")
+    with open(wav_path, "wb") as f:
+        f.write(wav_bytes)
+    dur = IDLE_TOTAL_FRAMES / IDLE_FPS if IDLE_TOTAL_FRAMES else 0
+    ss = (start_sec % dur) if dur else 0
+    subprocess.run([FFMPEG or "ffmpeg", "-y", "-loglevel", "error", "-stream_loop", "-1", "-ss", f"{ss:.2f}", "-i", idle,
+                    "-i", wav_path, "-map", "0:v", "-map", "1:a", "-shortest", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", out], check=True, timeout=60)
+    with open(out, "rb") as f:
+        return f.read()
+
+
 def render_segment(index, wav_future, clock, emotion="normal"):
     """音声合成の完了を待ち、再生開始見込み時刻のコマから動画を生成して mp4 のバイト列を返す"""
     global render_sec_ema
@@ -936,12 +985,15 @@ def render_segment(index, wav_future, clock, emotion="normal"):
 colab_tts_ready = False
 colab_turn_support = False  # Colab 側が区間の並行依頼（turn_id）に対応しているか
 colab_vc_ready = False      # Colab 側の声変換（Live → 学習した声）が使えるか
+# 口パクが使えるか: GPU のアプリが立ち上がり、手元と同じ顔を持っている。声の仕組み（GPU の AivisSpeech）の準備は
+# 立ち上がってから約2分半かかるので、それを待たずに 声は手元で作って 話し始める（2026-12-17）
+colab_lips_ready = False
 colab_vc_model_id = None    # Colab がいま使っている声の名札（モデルを切り替えた直後は前のモデルの声）
 remote_sec_ema = 1.0      # テキスト→動画（Colab 一括）の所要秒数の移動平均
 
 def poll_colab_tts():
     """Colab 側の GPU 音声合成の準備状況を定期確認（未準備・失敗時はローカルの CPU 合成を使う）"""
-    global colab_tts_ready, colab_turn_support, colab_vc_ready, colab_vc_model_id
+    global colab_tts_ready, colab_turn_support, colab_vc_ready, colab_vc_model_id, colab_lips_ready
     last_detail, last_vc = None, None
     uploaded_to = None  # 学習した声のモデルを送った Colab の URL（起動し直したら送り直す）
     preloaded_to = None  # 一覧のモデルの声を先に送り始めた Colab の URL
@@ -961,10 +1013,15 @@ def poll_colab_tts():
             colab_turn_support = bool(data.get("turn_support"))
             detail = data.get("detail", f"HTTP {res.status_code}")
             vc = data.get("vc") or {}
-            if ready:  # Colab の顔が手元の写しと違えば送り直す（起動し直した Colab には顔がない）
+            if res.ok:  # Colab の顔が手元の写しと違えば送り直す（起動し直した Colab には顔がない）。声の準備は待たない
                 avatar_pack.check_colab(url, data.get("avatar"))
+            av, have = data.get("avatar") or {}, avatar_pack.copy_info() or {}
+            lips = res.ok and bool(av.get("frames")) and (not have or av.get("id") == have.get("id"))
         except Exception as e:
-            ready, detail, url = False, f"接続不可: {type(e).__name__}", None
+            ready, detail, url, lips = False, f"接続不可: {type(e).__name__}", None, False
+        if lips != colab_lips_ready:
+            print(f"👄 口パク: {'使えます' if lips else '使えません'}", flush=True)
+        colab_lips_ready = lips
         if ready != colab_tts_ready or detail != last_detail:
             print(f"🗣️ Colab GPU 音声合成: {'使用中' if ready else '未使用'} ({detail})")
         colab_tts_ready, last_detail = ready, detail
@@ -1078,7 +1135,7 @@ threading.Thread(target=poll_colab_tts, daemon=True).start()
 prep.init(get_url=fetch_latest_colab_url, headers=TUNNEL_HEADERS, upload_model=upload_vc_model,
           vc_dir=os.path.dirname(VC_MODEL_PATH), topic=NTFY_TOPIC,
           tts=lambda text: synthesize_speech(text, wait_sec=60),
-          colab_status=lambda: {"connected": colab_tts_ready, "vc_ready": colab_vc_ready},
+          colab_status=lambda: {"connected": colab_tts_ready, "lips": colab_lips_ready, "vc_ready": colab_vc_ready},
           current_model=models.current_id)
 app.include_router(prep.router)
 
@@ -1399,6 +1456,10 @@ def chat_stream(req: ChatStreamRequest):
         jobs = []
         reply_emotion = None  # 1回の返事は1つの感情で統一（声と顔が途中で変わると分かりにくい）
         person_id = req.speaker_id if req.speaker_id in brain.list_people() else brain.GUEST_ID
+        if req.mode != "say" and not (colab_lips_ready or colab_tts_ready):
+            yield from wait_stream(req, person_id)
+            print(f"🏁 【全体の合計時間】: {time.time() - total_start:.2f}秒\n")
+            return
         turn = turn_open(req.turn_key)
         finished = False
         try:

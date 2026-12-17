@@ -1873,8 +1873,8 @@
     try {
       const d = await (await fetch("/api/prep/state")).json();
       const L = d.launch || {}, c = d.colab || {};
-      gpuState = { running: c.connected || ["starting", "started"].includes(L.state), ready: d.launch_ready };
-      const t = c.vc_ready ? "使えます（学習した声）" : c.connected ? "つながっています" : L.state === "starting" ? (L.detail || "起動しています...") : "止まっています";
+      gpuState = { running: c.connected || c.lips || ["starting", "started"].includes(L.state), ready: d.launch_ready };
+      const t = c.vc_ready ? "使えます（学習した声）" : (c.connected || c.lips) ? "つながっています" : L.state === "starting" ? (L.detail || "起動しています...") : "止まっています";
       document.getElementById("gpuText").innerText = t;
       const b = document.getElementById("gpuBtn");
       b.innerText = gpuState.running ? "止める" : "起動";
