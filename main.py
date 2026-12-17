@@ -308,11 +308,28 @@ CACHE_URL_FILE = os.path.join(DATA_DIR, "colab_url.txt")
 
 _ntfy_cache = {"url": None, "checked": 0.0, "time": 0}
 
+_ntfy_bg = threading.Lock()  # 裏での問い合わせは1つだけ
+
+def _ntfy_refresh_bg():
+    try:
+        _poll_ntfy()
+    finally:
+        _ntfy_bg.release()
+
 def fetch_url_from_ntfy():
     """ntfy のチャンネルから、Colab が最後に投稿したトンネル URL を取得（20秒キャッシュ）"""
     # GPU の準備を待っている間は早く気づけるよう4秒（2026-12-17）
     if _ntfy_cache["url"] and time.time() - _ntfy_cache["checked"] < (20 if colab_lips_ready else 2):
         return _ntfy_cache["url"]
+    # 口パクが使えるときは、今の URL のまま返して問い合わせは裏で（問い合わせ約0.8秒を返事の最初の区間が待っていた。
+    # 見回りは15秒おき・キャッシュは20秒なので、約3回に1回、話しかけたときに古くなっていた。2026-12-17）
+    if _ntfy_cache["url"] and colab_lips_ready:
+        if _ntfy_bg.acquire(blocking=False):
+            threading.Thread(target=_ntfy_refresh_bg, daemon=True).start()
+        return _ntfy_cache["url"]
+    return _poll_ntfy()
+
+def _poll_ntfy():
     try:
         r = requests.get(f"https://ntfy.sh/{NTFY_TOPIC}/json", params={"poll": "1", "since": "12h"}, timeout=5)
         urls = []
@@ -521,6 +538,20 @@ def api_look(image: UploadFile = File(...)):
     print(f"👀 見た: {r['state']} {r.get('pid') or ''} 近さ {r.get('score', '-')}（{time.time() - t:.2f}秒）")
     return {"look_id": look_id, "state": r["state"], "score": r.get("score"), "n": r.get("n", 0),
             "others": r.get("others", []), **_person_brief(r.get("pid"))}
+
+def _warm_ear():
+    """耳（声で話し手を見分ける）を起動したときに読み込んでおく。読み込みに約2.7秒かかり、
+    前は起動して最初に声で話したときの返事がその分遅れていた（2026-12-17）"""
+    try:
+        import voice_id
+        enc = voice_id._encoder()
+        import torch
+        with voice_id._lock, torch.no_grad():
+            enc.encode_batch(torch.zeros(1, voice_id.SR * 2))  # 1回目の計算の慣らし
+    except Exception as e:
+        print(f"ℹ️ 耳の読み込みを後回しにしました: {e}")
+
+threading.Thread(target=_warm_ear, daemon=True).start()
 
 @app.post("/api/hear")
 def api_hear(audio: UploadFile = File(...), solo_pid: str = Form("")):
