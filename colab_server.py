@@ -65,25 +65,38 @@ IDLE_VIDEO_PATH = os.path.join(MOTION_DIR, "idle.mp4")
 # ==============================================================================
 print("⏳ [1/4] 環境のチェック中...")
 
-# (1) Wav2Lip の確認
+# 取ってくるもの（部品・ライブラリ・重み）は同時に進める。1つずつだと約85秒かかっていた（2026-12-17）
+W2L_URL = "https://huggingface.co/camenduru/Wav2Lip/resolve/main/checkpoints/wav2lip_gan.pth"  # 公式と同じ 436MB
+SFD_URL = "https://huggingface.co/camenduru/Wav2Lip/resolve/main/face_detection/detection/sfd/s3fd.pth"
+DL_DIR = "/content/_dl"  # Wav2Lip を取り直すときに消されないよう、重みはいったん別の場所へ
+os.makedirs(DL_DIR, exist_ok=True)
+_bg = []
+
+def _bg_run(cmd):
+    _bg.append((cmd, subprocess.Popen(cmd)))
+
+w2l_ckpt = f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth"
+sfd_dir = f"{WAV2LIP_DIR}/face_detection/detection/sfd"
+sfd_path = os.path.join(sfd_dir, "s3fd.pth")
+need_w2l = not os.path.exists(w2l_ckpt) and not os.path.exists(f"{DRIVE_DIR}/checkpoints/wav2lip_gan.pth")
+need_sfd = not os.path.exists(sfd_path) or os.path.getsize(sfd_path) < 1000000
+if need_w2l:
+    print("📥 Wav2Lip の重み (wav2lip_gan.pth) を Hugging Face から取得中...")
+    _bg_run(["wget", "-q", "-O", f"{DL_DIR}/wav2lip_gan.pth", W2L_URL])
+if need_sfd:
+    print("📥 顔検出モデル (s3fd.pth) を取得中...")
+    _bg_run(["wget", "-q", "-O", f"{DL_DIR}/s3fd.pth", SFD_URL])
+
+# (1) Wav2Lip の確認 / (2) LivePortrait の確認（未導入ならクローン）
+clones = []
 if not os.path.exists(os.path.join(WAV2LIP_DIR, "audio.py")):
     print("📥 Wav2Lip をクローン中...")
     subprocess.run(["rm", "-rf", WAV2LIP_DIR], check=False)
-    subprocess.run(["git", "clone", "https://github.com/Rudrabha/Wav2Lip.git", WAV2LIP_DIR], check=True)
-    subprocess.run(["pip", "install", "gradio", "-q"], check=True)
-
-AUDIO_PY = os.path.join(WAV2LIP_DIR, "audio.py")
-if os.path.exists(AUDIO_PY):
-    subprocess.run([
-        "sed", "-i",
-        "s/librosa.filters.mel(hp.sample_rate, hp.n_fft/librosa.filters.mel(sr=hp.sample_rate, n_fft=hp.n_fft/g",
-        AUDIO_PY
-    ], check=False)
-
-# (2) LivePortrait の確認（未導入ならクローン＆重み取得）
+    clones.append(subprocess.Popen(["git", "clone", "-q", "https://github.com/Rudrabha/Wav2Lip.git", WAV2LIP_DIR]))
+    _bg_run(["pip", "install", "gradio", "-q"])
 if not os.path.exists(os.path.join(LIVEPORTRAIT_DIR, "inference.py")):
     print("📥 LivePortrait をクローン中...")
-    subprocess.run(["git", "clone", "https://github.com/KwaiVGI/LivePortrait.git", LIVEPORTRAIT_DIR], check=True)
+    clones.append(subprocess.Popen(["git", "clone", "-q", "https://github.com/KwaiVGI/LivePortrait.git", LIVEPORTRAIT_DIR]))
 
 # LivePortrait の依存パッケージ確認
 try:
@@ -94,12 +107,21 @@ try:
     import lmdb
 except ImportError:
     print("📥 LivePortrait 依存ライブラリ (onnx, onnxruntime, tyro, pykalman 等) をインストール中...")
-    subprocess.run([
-        "pip", "install",
-        "onnx", "onnxruntime-gpu", "onnxruntime", "tyro", "pykalman", "pyyaml",
-        "albumentations", "lmdb", "ffmpeg-python", "transformers", "-q"
-    ], check=False)
+    _bg_run(["pip", "install",
+             "onnx", "onnxruntime-gpu", "onnxruntime", "tyro", "pykalman", "pyyaml",
+             "albumentations", "lmdb", "ffmpeg-python", "transformers", "-q"])
 
+for c in clones:
+    if c.wait() != 0:
+        raise RuntimeError(f"クローンに失敗しました: {c.args}")
+
+AUDIO_PY = os.path.join(WAV2LIP_DIR, "audio.py")
+if os.path.exists(AUDIO_PY):
+    subprocess.run([
+        "sed", "-i",
+        "s/librosa.filters.mel(hp.sample_rate, hp.n_fft/librosa.filters.mel(sr=hp.sample_rate, n_fft=hp.n_fft/g",
+        AUDIO_PY
+    ], check=False)
 
 target_weight = os.path.join(LIVEPORTRAIT_DIR, "pretrained_weights", "liveportrait", "base_models", "appearance_feature_extractor.pth")
 if not os.path.exists(target_weight):
@@ -113,10 +135,14 @@ if not os.path.exists(target_weight):
         print("📥 Hugging Face から LivePortrait の重みをダウンロード中 (約1.5GB)...")
         try:
             from huggingface_hub import snapshot_download
-            snapshot_download(repo_id="KwaiVGI/LivePortrait", local_dir=os.path.join(LIVEPORTRAIT_DIR, "pretrained_weights"))
+            snapshot_download(repo_id="KwaiVGI/LivePortrait", local_dir=os.path.join(LIVEPORTRAIT_DIR, "pretrained_weights"),
+                              max_workers=16)
             print("✅ LivePortrait 重みダウンロード完了")
-            # 次回高速化のために Google Drive にバックアップ
+            # 次回高速化のために Google Drive にバックアップ（Drive がつながっていない＝ボタンで起動したときは、
+            # ただのフォルダに 1.5GB を写すだけで無駄なのでしない。2026-12-17）
             try:
+                if not os.path.ismount("/content/drive"):
+                    raise RuntimeError("Drive がつながっていません")
                 os.makedirs(drive_weights, exist_ok=True)
                 shutil.copytree(os.path.join(LIVEPORTRAIT_DIR, "pretrained_weights"), drive_weights, dirs_exist_ok=True)
                 print("💾 次回起動高速化のため Google Drive に重みをバックアップしました")
@@ -129,31 +155,24 @@ if not os.path.exists(target_weight):
 # (3) 自律モーション生成モジュール (procedural_motion) の準備
 print("✅ 自律モーション生成モジュール (procedural_motion) 準備完了（外部参照動画は不要です）")
 
+# 同時に進めていたものを待つ
+for cmd, p in _bg:
+    if p.wait() != 0:
+        print(f"⚠️ 失敗しました: {' '.join(cmd[:3])}", flush=True)
 
-# (4) Drive からの初期ファイル復元（存在すれば利用）
+# (4) Drive からの初期ファイル復元（存在すれば利用）・取ってきた重みを置く
 os.makedirs(f"{WAV2LIP_DIR}/checkpoints", exist_ok=True)
+os.makedirs(sfd_dir, exist_ok=True)
 if not os.path.exists("/content/base_avatar_loop.mp4") and os.path.exists(f"{DRIVE_DIR}/base_avatar_loop.mp4"):
     shutil.copy(f"{DRIVE_DIR}/base_avatar_loop.mp4", "/content/base_avatar_loop.mp4")
 if not os.path.exists("/content/base_avatar_cache.npz") and os.path.exists(f"{DRIVE_DIR}/base_avatar_cache.npz"):
     shutil.copy(f"{DRIVE_DIR}/base_avatar_cache.npz", "/content/base_avatar_cache.npz")
-if not os.path.exists(f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth") and os.path.exists(f"{DRIVE_DIR}/checkpoints/wav2lip_gan.pth"):
-    shutil.copy(f"{DRIVE_DIR}/checkpoints/wav2lip_gan.pth", f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth")
-if not os.path.exists(f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth"):
-    # Drive が使えないとき（Colab MCP から起動したときなど）は Hugging Face から取る（公式と同じ 436MB）
-    print("📥 Wav2Lip の重み (wav2lip_gan.pth) を Hugging Face から取得中...")
-    subprocess.run(["wget", "-q", "-O", f"{WAV2LIP_DIR}/checkpoints/wav2lip_gan.pth",
-                    "https://huggingface.co/camenduru/Wav2Lip/resolve/main/checkpoints/wav2lip_gan.pth"], check=False)
-
-# (5) 顔検出モデル (s3fd) の確認 & PyTorch 2.x パッチ適用
-sfd_dir = f"{WAV2LIP_DIR}/face_detection/detection/sfd"
-os.makedirs(sfd_dir, exist_ok=True)
-sfd_path = os.path.join(sfd_dir, "s3fd.pth")
-if not os.path.exists(sfd_path) or os.path.getsize(sfd_path) < 1000000:
-    print("📥 顔検出モデル (s3fd.pth) を取得中...")
-    subprocess.run([
-        "wget", "-q", "-O", sfd_path,
-        "https://huggingface.co/camenduru/Wav2Lip/resolve/main/face_detection/detection/sfd/s3fd.pth"
-    ], check=False)
+if not os.path.exists(w2l_ckpt) and os.path.exists(f"{DRIVE_DIR}/checkpoints/wav2lip_gan.pth"):
+    shutil.copy(f"{DRIVE_DIR}/checkpoints/wav2lip_gan.pth", w2l_ckpt)
+if need_w2l and os.path.exists(f"{DL_DIR}/wav2lip_gan.pth"):
+    shutil.move(f"{DL_DIR}/wav2lip_gan.pth", w2l_ckpt)
+if need_sfd and os.path.exists(f"{DL_DIR}/s3fd.pth"):
+    shutil.move(f"{DL_DIR}/s3fd.pth", sfd_path)
     for alias in ["s3fd-619a316847.pth", "s3fd-619a316812.pth"]:
         shutil.copy(sfd_path, os.path.join(sfd_dir, alias))
 
@@ -779,6 +798,8 @@ def fast_process_pipeline(face_img_path, audio_path, start_frame=0, out_path="/c
 # ==============================================================================
 # 5.5. ウォームアップ（初回リクエストだけ librosa/CUDA の初期化で十数秒かかるのを起動時に済ませる）
 # ==============================================================================
+lips_warm = [False]  # 口パクの慣らしが済んだか。済むまでは手元のアプリに「使える」と言わない（最初の1回が77秒かかった。2026-12-17）
+
 def warmup_pipeline():
     import wave
     warm_wav = "/content/warmup.wav"
@@ -791,6 +812,7 @@ def warmup_pipeline():
         w.writeframes(noise.tobytes())
     t0 = time.time()
     fast_process_pipeline(None, warm_wav)
+    lips_warm[0] = True
     print(f"🔥 ウォームアップ完了 ({time.time() - t0:.2f}秒) - 初回の会話から高速に応答します", flush=True)
 
 def warmup_after_avatar():
@@ -807,6 +829,23 @@ if gpu_face_tensor is not None:
         warmup_pipeline()
     except Exception as e:
         print(f"⚠️ ウォームアップスキップ: {e}")
+else:
+    def warmup_audio():
+        """顔がまだないときも、声の読み込みと口の形の計算の最初の1回（約20秒）だけは先に済ませておく。
+        顔が届いてからの慣らしが短くなり、早く話し始められる（2026-12-17）"""
+        try:
+            import wave
+            t0 = time.time()
+            p = "/content/warmup_audio.wav"
+            with wave.open(p, "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+                w.writeframes((np.random.randn(24000) * 300).astype(np.int16).tobytes())
+            audio.melspectrogram(audio.load_wav(p, 16000))
+            print(f"🔥 声の読み込みの慣らし完了 ({time.time() - t0:.2f}秒)", flush=True)
+        except Exception as e:
+            print(f"⚠️ 声の読み込みの慣らしをスキップ: {e}", flush=True)
+    import threading
+    threading.Thread(target=warmup_audio, daemon=True).start()
 
 # ==============================================================================
 # 6. Gradio サーバー起動
@@ -866,21 +905,22 @@ AIVIS_WARM_SPEAKER = int(os.environ.get("AIVIS_WARM_SPEAKER", "888753760"))
 aivis_state = {"ready": False, "detail": "未起動", "warm_synth_sec": None}
 
 def aivis_setup_worker():
+    # インストールは優先度を下げる（GPU 機の CPU は2つ。口パクの準備と取り合って、話し始めるのが遅れていた。2026-12-17）
     def step(msg):
         aivis_state["detail"] = msg
         print(f"🗣️ [GPU音声合成] {msg}", flush=True)
     try:
         t0 = time.time()
         step("uv をインストール中...")
-        subprocess.run(["pip", "install", "-q", "uv"], check=True)
+        subprocess.run(["nice", "-n", "15", "pip", "install", "-q", "uv"], check=True)
         if not os.path.exists(AIVIS_DIR):
             step("AivisSpeech Engine を取得中...")
-            subprocess.run(["git", "clone", "-q", "--depth", "1",
+            subprocess.run(["nice", "-n", "15", "git", "clone", "-q", "--depth", "1",
                             "https://github.com/Aivis-Project/AivisSpeech-Engine.git", AIVIS_DIR], check=True)
         step("依存ライブラリをインストール中（Python 3.11 環境を作成）...")
-        subprocess.run(["uv", "sync", "--no-default-groups", "-q"], cwd=AIVIS_DIR, check=True)
+        subprocess.run(["nice", "-n", "15", "uv", "sync", "--no-default-groups", "-q"], cwd=AIVIS_DIR, check=True)
         # AivisSpeech が Python 3.13 になり、GPUtil が使う distutils が無くて起動しない → setuptools の代わりを入れる
-        subprocess.run(["uv", "pip", "install", "-q", "--python", os.path.join(AIVIS_DIR, ".venv/bin/python"), "setuptools"],
+        subprocess.run(["nice", "-n", "15", "uv", "pip", "install", "-q", "--python", os.path.join(AIVIS_DIR, ".venv/bin/python"), "setuptools"],
                        cwd=AIVIS_DIR, check=True)
 
         # モデル配置（ソース実行時の保存先は AivisSpeech-Engine-Dev）
@@ -890,7 +930,7 @@ def aivis_setup_worker():
             dest = os.path.join(model_dir, f"{uuid.strip()}.aivmx")
             if not os.path.exists(dest):
                 step(f"音声モデルをダウンロード中 ({uuid.strip()[:8]})...")
-                subprocess.run(["curl", "-sL", "-o", dest,
+                subprocess.run(["nice", "-n", "15", "curl", "-sL", "-o", dest,
                                 f"https://api.aivis-project.com/v1/aivm-models/{uuid.strip()}/download?model_type=AIVMX"], check=True)
 
         # onnxruntime-gpu が CUDA/cuDNN を見つけられるよう、Colab の torch 同梱 NVIDIA ライブラリを渡す
@@ -996,7 +1036,7 @@ def api_tts_status():
         vc = {"ready": vc_live.state["ready"], "detail": vc_live.state["detail"], "model_id": vc_live.state.get("model_id")}
     except Exception:
         vc = {"ready": False, "detail": "なし"}
-    return {**aivis_state, "turn_support": True, "emotions": sorted(emotion_cache), "vc": vc,
+    return {**aivis_state, "turn_support": True, "emotions": sorted(emotion_cache), "vc": vc, "lips_warm": lips_warm[0],
             "avatar": avatar_info(quick=True)}
 
 # ------------------------------------------------------------------------------
@@ -1674,10 +1714,20 @@ def cloudflare_tunnel_worker(ntfy_topic=None):
                         print("\n" + "=" * 60)
                         print(f"⚡ 【Cloudflare トンネル起動完了】: {cf_url}")
                         if ntfy_topic:
-                            ok = publish_url_to_ntfy(cf_url, ntfy_topic)
-                            print("（URL をパソコン側へ自動で受け渡しました）" if ok else "⚠️ URL の受け渡しに失敗しました")
-
                             def republish(p=proc, u=cf_url):
+                                # 新しい URL はネットに広まるまで少しかかる。広まる前にパソコンが見に行くと「ない」を覚えてしまい、
+                                # 約1分つながらなかった（2026-12-17）。外から見えるのを確かめてから渡す（最大90秒）
+                                t0 = time.time()
+                                while time.time() - t0 < 90 and p.poll() is None:
+                                    try:
+                                        if requests.get(f"{u}/api/tts_status", timeout=5).status_code == 200:
+                                            break
+                                    except Exception:
+                                        pass
+                                    time.sleep(2)
+                                ok = publish_url_to_ntfy(u, ntfy_topic)
+                                print(f"（URL をパソコン側へ自動で受け渡しました。外から見えるまで {time.time() - t0:.0f}秒）" if ok
+                                      else "⚠️ URL の受け渡しに失敗しました", flush=True)
                                 # ntfy のメッセージは最大12時間保存されるため、長時間起動に備えて定期的に投稿し直す
                                 while p.poll() is None:
                                     time.sleep(3 * 3600)

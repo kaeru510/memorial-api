@@ -55,6 +55,7 @@ def _step(msg):
 
 
 def _setup_env():
+    # インストールは優先度を下げる（GPU 機の CPU は2つ。口パクの準備と取り合って、話し始めるのが遅れていた。2026-12-17）
     """Seed-VC の取得と Python 3.10 環境（初回だけ 1〜2 分）"""
     if os.path.exists(f"{SVC_DIR}/.ready"):
         state["env_ready"] = True
@@ -62,15 +63,15 @@ def _setup_env():
     os.environ["PATH"] = "/root/.local/bin:/root/.cargo/bin:" + os.environ["PATH"]
     _step("Seed-VC を取得中...")
     if not os.path.exists(SVC_DIR):
-        subprocess.run(["git", "clone", "-q", "https://github.com/Plachtaa/seed-vc.git", SVC_DIR], check=True)
-    subprocess.run(["git", "-C", SVC_DIR, "checkout", "-q", SVC_COMMIT], check=True)
+        subprocess.run(["nice", "-n", "15", "git", "clone", "-q", "https://github.com/Plachtaa/seed-vc.git", SVC_DIR], check=True)
+    subprocess.run(["nice", "-n", "15", "git", "-C", SVC_DIR, "checkout", "-q", SVC_COMMIT], check=True)
     _step("Seed-VC 用の Python 3.10 環境を作成中（1〜2分）...")
-    subprocess.run(["pip", "install", "-q", "uv"], check=True)
+    subprocess.run(["nice", "-n", "15", "pip", "install", "-q", "uv"], check=True)
     if not os.path.exists(SVC_PY):
-        subprocess.run(["uv", "venv", "-q", "-p", "3.10", SVC_VENV], check=True)
-    subprocess.run(["uv", "pip", "install", "-q", "--python", SVC_PY, "torch==2.4.0", "torchaudio==2.4.0",
+        subprocess.run(["nice", "-n", "15", "uv", "venv", "-q", "-p", "3.10", SVC_VENV], check=True)
+    subprocess.run(["nice", "-n", "15", "uv", "pip", "install", "-q", "--python", SVC_PY, "torch==2.4.0", "torchaudio==2.4.0",
                     "--index-url", "https://download.pytorch.org/whl/cu121"], check=True)
-    subprocess.run(["uv", "pip", "install", "-q", "--python", SVC_PY, "scipy==1.13.1", "librosa==0.10.2",
+    subprocess.run(["nice", "-n", "15", "uv", "pip", "install", "-q", "--python", SVC_PY, "scipy==1.13.1", "librosa==0.10.2",
                     "huggingface-hub>=0.28.1,<1", "munch==4.0.0", "einops==0.8.0", "descript-audio-codec==1.0.0",
                     "pydub==0.25.1", "transformers==4.46.3", "soundfile==0.12.1", "numpy==1.26.4",
                     "hydra-core==1.3.2", "pyyaml", "python-dotenv", "accelerate"], check=True)

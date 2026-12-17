@@ -306,11 +306,12 @@ SYNC_ENDPOINTS = [
 ]
 CACHE_URL_FILE = os.path.join(DATA_DIR, "colab_url.txt")
 
-_ntfy_cache = {"url": None, "checked": 0.0}
+_ntfy_cache = {"url": None, "checked": 0.0, "time": 0}
 
 def fetch_url_from_ntfy():
     """ntfy のチャンネルから、Colab が最後に投稿したトンネル URL を取得（20秒キャッシュ）"""
-    if _ntfy_cache["url"] and time.time() - _ntfy_cache["checked"] < 20:
+    # GPU の準備を待っている間は早く気づけるよう4秒（2026-12-17）
+    if _ntfy_cache["url"] and time.time() - _ntfy_cache["checked"] < (20 if colab_lips_ready else 4):
         return _ntfy_cache["url"]
     try:
         r = requests.get(f"https://ntfy.sh/{NTFY_TOPIC}/json", params={"poll": "1", "since": "12h"}, timeout=5)
@@ -322,13 +323,24 @@ def fetch_url_from_ntfy():
                 continue
             text = (msg.get("message") or "").strip()
             if msg.get("event") == "message" and text.startswith("https://"):
-                urls.append(text)
+                urls.append((text, msg.get("time") or 0))
         if urls:
-            _ntfy_cache["url"] = urls[-1]
+            _ntfy_cache["url"], _ntfy_cache["time"] = urls[-1]
         _ntfy_cache["checked"] = time.time()
     except Exception as e:
         print(f"ℹ️ ntfy から URL を取得できませんでした: {e}")
     return _ntfy_cache["url"]
+
+def gpu_url_stale():
+    """GPU を借り直したのに、まだ前の GPU の URL しか届いていない（返した GPU は消えきるまで少し動いている。2026-12-17）"""
+    import colab_launch as _cl
+    return bool(_cl.state.get("fresh_since")) and _ntfy_cache["time"] < _cl.state["fresh_since"]
+
+
+def gpu_can_talk():
+    """口パクが使えるか（見回りは15秒おきなので、借り直した直後は前の結果が残っている。そのときは使えない扱い）"""
+    return (colab_lips_ready or colab_tts_ready) and not gpu_url_stale()
+
 
 def fetch_latest_colab_url():
     """クラウド同期エンドポイントまたはローカルキャッシュから最新のColab URLを取得"""
@@ -336,7 +348,7 @@ def fetch_latest_colab_url():
     if NTFY_TOPIC:
         url = fetch_url_from_ntfy()
         if url and url != COLAB_GRADIO_URL:
-            print(f"🔄 Colab の最新 URL を受け取りました: {url}")
+            print(f"🔄 Colab の最新 URL を受け取りました: {url} ({time.strftime('%H:%M:%S')})")
             COLAB_GRADIO_URL = url
             gradio_client = None
             try:
@@ -1009,6 +1021,9 @@ def poll_colab_tts():
             url = fetch_latest_colab_url()
             res = requests.get(f"{url}/api/tts_status", headers=TUNNEL_HEADERS, timeout=5)
             data = res.json() if res.ok else {}
+            # GPU を借り直したときは、借りる前に届いた URL（返した GPU。消えきるまで少し動いている）を信じない（2026-12-17）
+            if gpu_url_stale():
+                raise RuntimeError("前の GPU の URL")
             ready = bool(data.get("ready"))
             colab_turn_support = bool(data.get("turn_support"))
             detail = data.get("detail", f"HTTP {res.status_code}")
@@ -1016,14 +1031,15 @@ def poll_colab_tts():
             if res.ok:  # Colab の顔が手元の写しと違えば送り直す（起動し直した Colab には顔がない）。声の準備は待たない
                 avatar_pack.check_colab(url, data.get("avatar"))
             av, have = data.get("avatar") or {}, avatar_pack.copy_info() or {}
-            lips = res.ok and bool(av.get("frames")) and (not have or av.get("id") == have.get("id"))
+            lips = (res.ok and bool(av.get("frames")) and (not have or av.get("id") == have.get("id"))
+                    and data.get("lips_warm", True))  # 慣らしが済むまで待つ（古い Colab には lips_warm がない）
         except Exception as e:
             ready, detail, url, lips = False, f"接続不可: {type(e).__name__}", None, False
         if lips != colab_lips_ready:
-            print(f"👄 口パク: {'使えます' if lips else '使えません'}", flush=True)
+            print(f"👄 口パク: {'使えます' if lips else '使えません'} ({time.strftime('%H:%M:%S')})", flush=True)
         colab_lips_ready = lips
         if ready != colab_tts_ready or detail != last_detail:
-            print(f"🗣️ Colab GPU 音声合成: {'使用中' if ready else '未使用'} ({detail})")
+            print(f"🗣️ Colab GPU 音声合成: {'使用中' if ready else '未使用'} ({detail}) {time.strftime('%H:%M:%S')}")
         colab_tts_ready, last_detail = ready, detail
         colab_vc_ready = bool(vc.get("ready"))
         colab_vc_model_id = vc.get("model_id")
@@ -1041,7 +1057,9 @@ def poll_colab_tts():
             if url and colab_vc_ready and preloaded_to != url:  # 今の声が使えるようになってから、ほかのモデルの声を先に送る
                 preloaded_to = url
                 start_preload(url, delay=60)
-        time.sleep(15)
+        # GPU の準備を待っている間は3秒おき（15秒おきだと、立ち上がってから気づくまでに最大15秒×2 かかっていた。2026-12-17）
+        waiting = colab_launch.state.get("state") in ("starting", "started") and not colab_lips_ready
+        time.sleep(3 if waiting else 15)
 
 def upload_vc_model(url):
     """学習した声のモデルと見本を Colab に送る（本人の声なので GitHub には置かず、ここから直接送る）"""
@@ -1135,7 +1153,7 @@ threading.Thread(target=poll_colab_tts, daemon=True).start()
 prep.init(get_url=fetch_latest_colab_url, headers=TUNNEL_HEADERS, upload_model=upload_vc_model,
           vc_dir=os.path.dirname(VC_MODEL_PATH), topic=NTFY_TOPIC,
           tts=lambda text: synthesize_speech(text, wait_sec=60),
-          colab_status=lambda: {"connected": colab_tts_ready, "lips": colab_lips_ready, "vc_ready": colab_vc_ready},
+          colab_status=lambda: {"connected": colab_tts_ready and not gpu_url_stale(), "lips": gpu_can_talk(), "vc_ready": colab_vc_ready},
           current_model=models.current_id)
 app.include_router(prep.router)
 
@@ -1456,7 +1474,7 @@ def chat_stream(req: ChatStreamRequest):
         jobs = []
         reply_emotion = None  # 1回の返事は1つの感情で統一（声と顔が途中で変わると分かりにくい）
         person_id = req.speaker_id if req.speaker_id in brain.list_people() else brain.GUEST_ID
-        if req.mode != "say" and not (colab_lips_ready or colab_tts_ready):
+        if req.mode != "say" and not gpu_can_talk():
             yield from wait_stream(req, person_id)
             print(f"🏁 【全体の合計時間】: {time.time() - total_start:.2f}秒\n")
             return

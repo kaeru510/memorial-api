@@ -70,8 +70,18 @@ def _ready():
     return True, ""
 
 
+_tok = {"v": "", "t": 0.0}
+
+
+def _token():
+    """Google の鍵。作るのに毎回 2.3 秒かかり、起動のたびに8回作っていた。1時間使えるので30分は使い回す（2026-12-17）"""
+    if not _tok["v"] or time.time() - _tok["t"] > 1800:
+        _tok.update(v=_gcloud("auth", "application-default", "print-access-token"), t=time.time())
+    return _tok["v"]
+
+
 def call(tool, args):
-    tok = _gcloud("auth", "application-default", "print-access-token")
+    tok = _token()
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
     req = urllib.request.Request("https://colaboratory.googleapis.com/mcp", body.encode(), {
         "Authorization": "Bearer " + tok, "x-goog-user-project": _project(), "content-type": "application/json",
@@ -95,11 +105,15 @@ def _runtimes():
         return []
 
 
-def _upload(rid, local, remote):
-    c = call("get_runtime", {"name": f"runtimes/{rid}"})["connectionInfo"]
+def _upload(rid, local, remote, conn=None, made=None):
+    c = conn or call("get_runtime", {"name": f"runtimes/{rid}"})["connectionInfo"]
     url, tok = c["url"].rstrip("/"), c["token"]
     parts = remote.split("/")
     for i in range(1, len(parts)):
+        if made is not None:  # 同じフォルダは1回だけ作る
+            if "/".join(parts[:i]) in made:
+                continue
+            made.add("/".join(parts[:i]))
         rq = urllib.request.Request(f"{url}/api/contents/{'/'.join(parts[:i])}", json.dumps({"type": "directory"}).encode(),
                                     {"X-Colab-Runtime-Proxy-Token": tok, "content-type": "application/json"}, method="PUT")
         try:
@@ -133,14 +147,17 @@ def _start_worker(topic):
         t0 = time.time()
         lap = lambda what: print(f"⏱️ Colab の起動: {what} {time.time() - t0:.0f}秒", flush=True)  # どこに時間がかかるか（2026-12-17）
         if RUNTIME_ID not in _runtimes():
+            state["fresh_since"] = time.time()  # この時より前に届いた URL は返した GPU のもの
             call("create_runtime", {"runtimeId": RUNTIME_ID, "runtime": {"runtimeSpec": {
                 "accelerator": ACCEL, "shape": "SHAPE_STANDARD", "variant": "VARIANT_GPU"}}})
             lap("GPU を借りた")
         state["runtime"] = RUNTIME_ID
         sid = call("create_session", {"parent": f"runtimes/{RUNTIME_ID}"})["name"]
         state["detail"] = "アプリの部品を送っています..."
+        conn, made = call("get_runtime", {"name": f"runtimes/{RUNTIME_ID}"})["connectionInfo"], set()
         for f in COLAB_FILES:
-            _upload(RUNTIME_ID, os.path.join(HERE, f), f"content/up/{f}")
+            _upload(RUNTIME_ID, os.path.join(HERE, f), f"content/up/{f}", conn, made)
+        lap("部品を送った")
         code = f"FILES = {COLAB_FILES!r}\nTOPIC = {topic!r}\n" + START_CODE
         r = call("execute_code", {"session": sid, "code": code, "executionId": str(uuid.uuid4())})
         if "started" not in (r.get("stdout") or ""):
