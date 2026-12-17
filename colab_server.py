@@ -454,6 +454,28 @@ def load_emotion_caches(use_drive=True):
     if emotion_cache:
         print(f"✅ 感情ループ展開完了: {', '.join(sorted(emotion_cache))}")
 
+def load_emotion_caches_bg():
+    """/content の表情のループを1つずつ開いて、できたものから使う（会話を止めないよう、GPU の順番は入れるときだけ取る）"""
+    t0, base = time.time(), cached_frames
+    for emo in EMOTION_NAMES:
+        path = emotion_loop_path(emo)
+        if not os.path.exists(path):
+            continue
+        frames = read_video_frames(path)
+        if base is not cached_frames:  # 開いている間に別の顔に替わった
+            print("ℹ️ 表情を開いている間に顔が替わったので、やめます", flush=True)
+            return
+        if len(frames) != len(cached_frames) or len(cached_frames) == 0:
+            print(f"ℹ️ 感情ループ [{emo}] は現在のアバターと一致しないため使いません")
+            continue
+        gpu = precompute_face_tensor(frames, cached_coords)
+        with gpu_lock:
+            if base is not cached_frames:
+                return
+            emotion_cache[emo] = {"frames": frames, "gpu": gpu}
+    print(f"✅ 感情ループ展開完了: {', '.join(sorted(emotion_cache))}（{time.time() - t0:.0f}秒）", flush=True)
+
+
 def build_emotion_loops(face_img_path, emotions=EMOTION_NAMES, progress=None):
     """現在のアバター写真から感情ループを生成（1つあたり LivePortrait 数分）"""
     for n, emo in enumerate(emotions, 1):
@@ -1223,7 +1245,6 @@ def api_avatar_restore(files: list[UploadFile] = File(...), presets: str = Form(
         for name in got:
             shutil.move(f"{tmp}/{name}", f"/content/{name}")
         ok = reload_avatar_cache()
-        load_emotion_caches(use_drive=False)
     shutil.rmtree(tmp, ignore_errors=True)
     if presets:
         try:
@@ -1232,8 +1253,14 @@ def api_avatar_restore(files: list[UploadFile] = File(...), presets: str = Form(
             print(f"⚠️ 表情の設定は受け取れませんでした: {e}")
     if not ok:
         raise HTTPException(status_code=500, detail="顔のファイルを読み込めませんでした")
-    print(f"✅ 手元のアプリから顔を受け取りました（{len(cached_frames)} コマ、表情: {sorted(emotion_cache)}）", flush=True)
-    threading.Thread(target=warmup_after_avatar, daemon=True).start()
+    print(f"✅ 手元のアプリから顔を受け取りました（{len(cached_frames)} コマ。表情はこのあと後ろで開きます）", flush=True)
+
+    def after():
+        # 表情3つを開き終わるまで待つと、話し始めが約20秒遅れていた。ふつうの顔で先に話せるようにし、
+        # 慣らしのあとで表情を1つずつ開く（開き終わるまでは ふつうの顔で口パク。2026-12-17）
+        warmup_after_avatar()
+        load_emotion_caches_bg()
+    threading.Thread(target=after, daemon=True).start()
     return avatar_info()
 
 # 1回の返答（turn）の区間は並行してリクエストされる。音声合成だけは区間順に行い、
